@@ -1,0 +1,30 @@
+[Unit]
+Description=Allow-listed hosting account provisioner
+After=mariadb.service
+Requires=mariadb.service
+
+[Service]
+Type=simple
+User=root
+Group=hosting-panel
+UMask=0007
+Environment=PROVISIONER_SOCKET=/run/hosting-provisioner.sock
+Environment=HOSTING_ROOT=/srv/hosting
+Environment=PROVISIONER_GROUP=hosting-panel
+EnvironmentFile=/etc/default/hosting-provisioner
+ExecStart=/usr/bin/python3 /usr/local/libexec/hosting-provisioner.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/subuid /etc/subgid /srv/hosting
+
+[Install]
+WantedBy=multi-user.target
