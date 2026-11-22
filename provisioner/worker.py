@@ -21,7 +21,7 @@ USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
 SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 RESERVED_USERS = {"root", "www-data", "nobody", "mysql", "postgres", "daemon", "bin", "sys", "sync"}
-HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "domain.com").lower()
+HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "tkj-smkn1abang.my.id").lower()
 PHP_FPM_VERSION = os.environ.get("PHP_FPM_VERSION", "8.3")
 
 
@@ -140,7 +140,7 @@ php_admin_value[sys_temp_dir] = {home}/tmp
 """
     try_files = "try_files $uri $uri/ /index.php?$query_string;" if runtime == "php" else "try_files $uri $uri/ =404;"
     vhost = f"""server {{
-    listen 127.0.0.1:8080;
+    listen 127.0.0.1:8000;
     server_name {domain};
     root {home}/public_html;
     index {"index.php index.html" if runtime == "php" else "index.html"};

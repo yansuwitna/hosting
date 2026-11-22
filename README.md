@@ -64,9 +64,9 @@ sudo install -o root -g root -m 0755 provisioner/worker.py /usr/local/libexec/ho
 
 Jalankan PHP-FPM panel sebagai user khusus `hosting-panel` (bukan `www-data` yang juga menjalankan Nginx); pool tersebut memakai group `hosting-panel`. Ambil UID-nya dengan `id -u hosting-panel`, lalu buat `/etc/default/hosting-provisioner` milik root mode `0600` dengan isi `PROVISIONER_ALLOWED_UID=<UID tersebut>`. Salin `provisioner/hosting-provisioner.service` ke `/etc/systemd/system/`, lalu jalankan `systemctl daemon-reload && systemctl enable --now hosting-provisioner`. Pastikan MariaDB root memakai autentikasi socket lokal. Setelah itu, pasang dependensi Laravel dan jalankan migrasi sebelum mencoba membuat akun.
 
-Worker saat ini menyiapkan Linux user, direktori, database, konfigurasi Nginx, dan (untuk runtime PHP) pool PHP-FPM. Status `provisioned` belum menjamin situs dapat diakses sampai DNS wildcard dan konfigurasi Tunnel diarahkan ke `http://127.0.0.1:8080`.
+Worker saat ini menyiapkan Linux user, direktori, database, konfigurasi Nginx, dan (untuk runtime PHP) pool PHP-FPM. Status `provisioned` belum menjamin situs dapat diakses sampai DNS wildcard dan konfigurasi Tunnel diarahkan ke `http://127.0.0.1:8000`.
 
-Contoh konfigurasi Tunnel tersedia di `provisioner/cloudflared-config.yml.example`. Gabungkan ingress wildcard `*.domain.com` ke konfigurasi tunnel Anda, ganti domain dan UUID, validasi dengan `cloudflared tunnel ingress validate`, lalu arahkan wildcard DNS ke tunnel. Pastikan rule khusus panel yang mungkin sudah ada ditempatkan sebelum rule wildcard.
+Contoh konfigurasi Tunnel tersedia di `provisioner/cloudflared-config.yml.example`. Gabungkan ingress wildcard `*.tkj-smkn1abang.my.id` ke konfigurasi tunnel Anda, ganti domain dan UUID, validasi dengan `cloudflared tunnel ingress validate`, lalu arahkan wildcard DNS ke tunnel. Pastikan rule khusus panel yang mungkin sudah ada ditempatkan sebelum rule wildcard.
 
 Cloudflare `cloudflared` memakai rule ingress hostname wildcard untuk meneruskan subdomain ke layanan lokal, dan konfigurasi ingress harus berakhir dengan rule catch-all. Ikuti [panduan Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/) untuk menggabungkan konfigurasi dengan tunnel yang sudah ada.
 

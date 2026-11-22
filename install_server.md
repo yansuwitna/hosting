@@ -9,15 +9,15 @@ Dokumentasi ini berisi langkah-langkah instalasi **code-server** (VS Code di bro
 Sebelum memulai, pastikan hal-hal berikut sudah terpenuhi:
 1. Server berbasis **Ubuntu / Debian** dengan akses `sudo` / `root`.
 2. **DNS A Record** sudah diarahkan ke IP Public server:
-   - `hosting-dev.domain.com` $\rightarrow$ `IP_SERVER_KAMU`
-   - `hosting-ssh.domain.com` $\rightarrow$ `IP_SERVER_KAMU`
+   - `hosting-dev.tkj-smkn1abang.my.id` $\rightarrow$ `IP_SERVER_KAMU`
+   - `hosting-ssh.tkj-smkn1abang.my.id` $\rightarrow$ `IP_SERVER_KAMU`
 3. Port **80** (HTTP) dan **443** (HTTPS) terbuka pada firewall (UFW / Cloud Firewall).
 
 ---
 
 ## 1. Instalasi & Konfigurasi `code-server`
 
-**Target Domain:** `https://hosting-dev.domain.com`
+**Target Domain:** `https://hosting-dev.tkj-smkn1abang.my.id`
 
 ### A. Instalasi
 Jalankan perintah berikut untuk menginstal `code-server`:
@@ -50,7 +50,7 @@ sudo systemctl restart code-server@$USER
 
 ## 2. Instalasi & Konfigurasi `shellinabox`
 
-**Target Domain:** `https://hosting-ssh.domain.com`
+**Target Domain:** `https://hosting-ssh.tkj-smkn1abang.my.id`
 
 ### A. Instalasi & Aktivasi Service
 Instal paket `shellinabox` dan aktifkan service-nya (default berjalan pada port `4200`):
@@ -87,11 +87,11 @@ Instal Nginx agar kedua layanan dapat diakses menggunakan nama domain tanpa perl
 sudo apt install -y nginx
 ```
 
-### A. Virtual Host untuk `hosting-dev.domain.com`
+### A. Virtual Host untuk `hosting-dev.tkj-smkn1abang.my.id`
 Buat file konfigurasi baru:
 
 ```bash
-sudo nano /etc/nginx/sites-available/hosting-dev.domain.com
+sudo nano /etc/nginx/sites-available/hosting-dev.tkj-smkn1abang.my.id
 ```
 
 Isi dengan konfigurasi berikut (mendukung WebSocket untuk terminal & ekstensi VS Code):
@@ -99,7 +99,7 @@ Isi dengan konfigurasi berikut (mendukung WebSocket untuk terminal & ekstensi VS
 ```nginx
 server {
     listen 80;
-    server_name hosting-dev.domain.com;
+    server_name hosting-dev.tkj-smkn1abang.my.id;
 
     location / {
         proxy_pass http://127.0.0.1:8080/;
@@ -114,11 +114,11 @@ server {
 }
 ```
 
-### B. Virtual Host untuk `hosting-ssh.domain.com`
+### B. Virtual Host untuk `hosting-ssh.tkj-smkn1abang.my.id`
 Buat file konfigurasi baru:
 
 ```bash
-sudo nano /etc/nginx/sites-available/hosting-ssh.domain.com
+sudo nano /etc/nginx/sites-available/hosting-ssh.tkj-smkn1abang.my.id
 ```
 
 Isi dengan konfigurasi berikut:
@@ -126,7 +126,7 @@ Isi dengan konfigurasi berikut:
 ```nginx
 server {
     listen 80;
-    server_name hosting-ssh.domain.com;
+    server_name hosting-ssh.tkj-smkn1abang.my.id;
 
     location / {
         proxy_pass http://127.0.0.1:4200/;
@@ -142,8 +142,8 @@ server {
 Buat symlink ke folder `sites-enabled`, uji konfigurasi, dan reload Nginx:
 
 ```bash
-sudo ln -s /etc/nginx/sites-available/hosting-dev.domain.com /etc/nginx/sites-enabled/
-sudo ln -s /etc/nginx/sites-available/hosting-ssh.domain.com /etc/nginx/sites-enabled/
+sudo ln -s /etc/nginx/sites-available/hosting-dev.tkj-smkn1abang.my.id /etc/nginx/sites-enabled/
+sudo ln -s /etc/nginx/sites-available/hosting-ssh.tkj-smkn1abang.my.id /etc/nginx/sites-enabled/
 sudo nginx -t
 sudo systemctl reload nginx
 ```
@@ -156,7 +156,7 @@ Instal Certbot untuk mengamankan kedua domain dengan sertifikat SSL gratis:
 
 ```bash
 sudo apt install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d hosting-dev.domain.com -d hosting-ssh.domain.com
+sudo certbot --nginx -d hosting-dev.tkj-smkn1abang.my.id -d hosting-ssh.tkj-smkn1abang.my.id
 ```
 
 Ikuti instruksi di layar (masukkan email aktif dan pilih opsi **Redirect** HTTP ke HTTPS).
@@ -167,8 +167,8 @@ Ikuti instruksi di layar (masukkan email aktif dan pilih opsi **Redirect** HTTP 
 
 | Layanan | URL Akses | Perintah Cek Status |
 | :--- | :--- | :--- |
-| **Web IDE (Coder)** | `https://hosting-dev.domain.com` | `sudo systemctl status code-server@$USER` |
-| **Web SSH** | `https://hosting-ssh.domain.com` | `sudo systemctl status shellinabox` |
+| **Web IDE (Coder)** | `https://hosting-dev.tkj-smkn1abang.my.id` | `sudo systemctl status code-server@$USER` |
+| **Web SSH** | `https://hosting-ssh.tkj-smkn1abang.my.id` | `sudo systemctl status shellinabox` |
 | **Web Server** | - | `sudo systemctl status nginx` |
 
 ### Catatan Keamanan

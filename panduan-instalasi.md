@@ -98,10 +98,10 @@ Atur paling sedikit nilai berikut:
 ```dotenv
 APP_ENV=production
 APP_DEBUG=false
-APP_URL=https://panel.domain.com
+APP_URL=https://panel.tkj-smkn1abang.my.id
 APP_LOCALE=id
 
-HOSTING_DOMAIN=domain.com
+HOSTING_DOMAIN=tkj-smkn1abang.my.id
 PROVISIONER_SOCKET=/run/hosting-provisioner.sock
 
 DB_CONNECTION=mariadb
@@ -118,7 +118,7 @@ CACHE_STORE=file
 QUEUE_CONNECTION=sync
 ```
 
-Ganti `domain.com`, `panel.domain.com`, dan kata sandi dengan nilai milik Anda.
+Ganti `tkj-smkn1abang.my.id`, `panel.tkj-smkn1abang.my.id`, dan kata sandi dengan nilai milik Anda.
 
 ## 6. Pasang dependensi dan inisialisasi Laravel
 
@@ -163,10 +163,10 @@ Jika build frontend diulang, terapkan kembali ACL pada `public/build`. ACL ini m
 
 ```sh
 sudo -u hosting-panel -- bash -c \
-  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin@domain.com "Administrator"'
+  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin@tkj-smkn1abang.my.id "Administrator"'
 ```
 
-Perintah meminta kata sandi di terminal. Setelah login, buka `https://panel.domain.com/login`.
+Perintah meminta kata sandi di terminal. Setelah login, buka `https://panel.tkj-smkn1abang.my.id/login`.
 
 ## 8. Siapkan PHP-FPM untuk panel
 
@@ -200,8 +200,8 @@ Buat `/etc/nginx/sites-available/hosting-panel.conf`:
 
 ```nginx
 server {
-    listen 127.0.0.1:8080;
-    server_name panel.domain.com;
+    listen 127.0.0.1:8000;
+    server_name panel.tkj-smkn1abang.my.id;
     root /var/www/hosting-panel/public;
     index index.php;
     server_tokens off;
@@ -234,17 +234,21 @@ nginx -t
 systemctl reload php8.3-fpm nginx
 ```
 
-Skrip instalasi sudah menambahkan default virtual host lokal pada `127.0.0.1:8080` yang mengembalikan 404 jika hostname tidak cocok.
+Skrip instalasi sudah menambahkan default virtual host lokal pada `127.0.0.1:8000` yang mengembalikan 404 jika hostname tidak cocok.
 
 ## 10. Pasang worker provisioning
 
-Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan kodenya sudah ditinjau.
+Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan source proyek tersedia di `/root/app` pada LXC. Semua path perintah di bawah ini diawali `/`, sehingga tetap benar meski direktori aktif shell Anda adalah `/etc/cloudflared` atau direktori lain.
 
 ```sh
 groupadd --system hosting-panel 2>/dev/null || true
-install -o root -g root -m 0755 \
-  /root/app/provisioner/worker.py \
-  /usr/local/libexec/hosting-provisioner.py
+test -f /root/app/provisioner/worker.py || {
+  echo 'File /root/app/provisioner/worker.py tidak ditemukan. Sesuaikan lokasi source proyek.' >&2
+  exit 1
+}
+install -d -o root -g root -m 0755 /usr/local/libexec
+install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+install -o root -g root -m 0644 /root/app/provisioner/hosting-provisioner.service /etc/systemd/system/hosting-provisioner.service
 id -u hosting-panel
 ```
 
@@ -257,7 +261,7 @@ chown root:root /etc/default/hosting-provisioner
 chmod 0600 /etc/default/hosting-provisioner
 ```
 
-Edit `/etc/systemd/system/hosting-provisioner.service` dari file `provisioner/hosting-provisioner.service`. Pastikan `HOSTING_DOMAIN=domain.com` sesuai domain Anda. Aktifkan worker:
+Unit service sudah disalin dari proyek dan memakai `HOSTING_DOMAIN=tkj-smkn1abang.my.id`. Jika domain atau lokasi source berbeda, sesuaikan file unit tersebut sebelum menjalankan perintah berikut. Aktifkan worker:
 
 ```sh
 systemctl daemon-reload
@@ -269,18 +273,83 @@ Pembuatan akun PHP membutuhkan MariaDB, Nginx, dan PHP-FPM aktif. Worker membuat
 
 ## 11. Hubungkan Cloudflare Tunnel
 
-Worker dan Nginx melayani akun pada `127.0.0.1:8080`. Gabungkan rule berikut ke konfigurasi tunnel yang sudah ada; jangan menimpa UUID atau file kredensial tunnel Anda.
+Bagian ini memakai **locally-managed tunnel**: konfigurasi tunnel disimpan di LXC dan `cloudflared` meneruskan semua request domain ke Nginx lokal pada `127.0.0.1:8000`. Jangan membuat published application route di dashboard yang mengarahkan hostname yang sama ke origin lain.
+
+### 11.1 Buat tunnel di LXC
+
+Pastikan paket `cloudflared` dari langkah 2 sudah terpasang. Jalankan login sebagai root; perintah menampilkan URL untuk mengotorisasi akun Cloudflare. Buka URL itu pada browser Anda dan pilih domain `tkj-smkn1abang.my.id`:
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create hosting-lxc
+cloudflared tunnel list
+```
+
+Simpan UUID tunnel yang ditampilkan. Perintah login membuat `cert.pem` di `/root/.cloudflared/`; perintah create membuat file kredensial `<UUID>.json` di direktori itu. Jangan membagikan atau memasukkan kedua file tersebut ke repository.
+
+Salin file kredensial ke direktori konfigurasi service:
+
+```sh
+install -d -o root -g root -m 0700 /etc/cloudflared
+install -o root -g root -m 0600 \
+  /root/.cloudflared/UUID_TUNNEL.json /etc/cloudflared/UUID_TUNNEL.json
+```
+
+Ganti `UUID_TUNNEL` pada nama file dengan UUID yang sebenarnya.
+
+### 11.2 Atur DNS domain ke tunnel
+
+Buat record DNS tunnel untuk hostname panel dan wildcard akun hosting:
+
+```sh
+cloudflared tunnel route dns hosting-lxc panel.tkj-smkn1abang.my.id
+cloudflared tunnel route dns hosting-lxc '*.tkj-smkn1abang.my.id'
+```
+
+Jika perintah wildcard tidak membuat record, buka **Cloudflare Dashboard → DNS → Records** dan buat record `CNAME` dengan nama `*` yang menunjuk ke `<UUID_TUNNEL>.cfargotunnel.com`, dengan proxy Cloudflare aktif. Pastikan zone `tkj-smkn1abang.my.id` memang aktif di akun Cloudflare dan tidak ada record yang bertabrakan. Wildcard ini mencakup `akun1.tkj-smkn1abang.my.id`; tidak mencakup hostname bertingkat seperti `blog.akun1.tkj-smkn1abang.my.id`.
+
+### 11.3 Buat konfigurasi ingress
+
+Buat `/etc/cloudflared/config.yml`, ganti `UUID_TUNNEL` dengan UUID tunnel sebenarnya:
 
 ```yaml
+tunnel: UUID_TUNNEL
+credentials-file: /etc/cloudflared/UUID_TUNNEL.json
+
 ingress:
-  - hostname: panel.domain.com
-    service: http://127.0.0.1:8080
-  - hostname: "*.domain.com"
-    service: http://127.0.0.1:8080
+  - hostname: panel.tkj-smkn1abang.my.id
+    service: http://127.0.0.1:8000
+  - hostname: "*.tkj-smkn1abang.my.id"
+    service: http://127.0.0.1:8000
   - service: http_status:404
 ```
 
-Rule hostname khusus panel diletakkan sebelum wildcard. Ganti domain, validasi konfigurasi, buat/atur DNS untuk `panel.domain.com` dan `*.domain.com`, lalu muat ulang service tunnel. Cloudflare mendukung wildcard hostname pada konfigurasi ingress dan mewajibkan catch-all rule di akhir konfigurasi. [Dokumentasi ingress Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/)
+Lindungi konfigurasi dan validasi bahwa hostname cocok ke origin lokal:
+
+```sh
+chown root:root /etc/cloudflared/config.yml
+chmod 0600 /etc/cloudflared/config.yml
+cloudflared tunnel ingress validate
+cloudflared tunnel ingress rule https://panel.tkj-smkn1abang.my.id
+cloudflared tunnel ingress rule https://akun1.tkj-smkn1abang.my.id
+```
+
+Hostname panel harus berada sebelum wildcard, dan rule `http_status:404` harus menjadi rule terakhir. Wildcard ingress cocok untuk subdomain satu tingkat.
+
+### 11.4 Jalankan tunnel sebagai service
+
+Pasang dan aktifkan service systemd:
+
+```sh
+cloudflared service install
+systemctl enable --now cloudflared
+systemctl status cloudflared
+journalctl -u cloudflared -n 50 --no-pager
+```
+
+Pastikan status tunnel **Healthy** pada **Cloudflare Dashboard → Networking → Tunnels**. Kalau `cloudflared service install` menyatakan service sudah terpasang, periksa bahwa service membaca `/etc/cloudflared/config.yml`, lalu jalankan `systemctl restart cloudflared`.
+
+Cloudflare Tunnel membuat koneksi keluar dari LXC; origin Nginx tidak perlu dibuka langsung ke internet. Lihat [panduan tunnel lokal Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/) dan [aturan ingress](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/).
 
 ## 12. Pemeriksaan awal
 
@@ -288,10 +357,10 @@ Periksa layanan dan origin lokal:
 
 ```sh
 systemctl status mariadb nginx php8.3-fpm hosting-provisioner
-curl -i -H 'Host: panel.domain.com' http://127.0.0.1:8080/up
+curl -i -H 'Host: panel.tkj-smkn1abang.my.id' http://127.0.0.1:8000/up
 ```
 
-Setelah DNS/Tunnel aktif, buka `https://panel.domain.com/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan. Kredensial panel dan database akun ditampilkan sekali; salin dan sampaikan melalui kanal aman.
+Setelah DNS/Tunnel aktif, buka `https://panel.tkj-smkn1abang.my.id/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan. Kredensial panel dan database akun ditampilkan sekali; salin dan sampaikan melalui kanal aman.
 
 ## 13. Fitur yang belum tersedia
 

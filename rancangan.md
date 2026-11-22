@@ -8,8 +8,8 @@ Dokumen ini adalah rancangan awal sebelum implementasi. Distribusi Linux, kapasi
 
 ## 2. Asumsi dan keputusan rancangan
 
-- Domain contoh: `domain.com`; DNS dikelola Cloudflare dan menggunakan Cloudflare Tunnel.
-- Setiap pengguna memperoleh subdomain, misalnya `akun1.domain.com`. Wildcard DNS `*.domain.com` diarahkan ke tunnel agar akun baru tidak memerlukan perubahan DNS individual.
+- Domain contoh: `tkj-smkn1abang.my.id`; DNS dikelola Cloudflare dan menggunakan Cloudflare Tunnel.
+- Setiap pengguna memperoleh subdomain, misalnya `akun1.tkj-smkn1abang.my.id`. Wildcard DNS `*.tkj-smkn1abang.my.id` diarahkan ke tunnel agar akun baru tidak memerlukan perubahan DNS individual.
 - Pengunjung tidak mengakses port aplikasi secara langsung. Reverse proxy memilih layanan berdasarkan hostname lalu meneruskan trafik ke port internal yang hanya mendengarkan pada localhost atau jaringan privat.
 - Tiap website Node.js mendapat port internal unik yang dikelola sistem. Port bukan alamat publik dan tidak boleh dapat diakses dari internet.
 - Situs PHP berjalan di belakang web server dengan PHP-FPM. Pool PHP-FPM dijalankan sebagai user Linux pemilik situs atau identitas terisolasi yang setara.
@@ -101,13 +101,13 @@ Penghapusan akun harus menjadi proses bertahap: nonaktifkan routing, hentikan pr
 
 ## 6. Routing domain dan port
 
-- Alamat pengguna dibentuk konsisten, misalnya `akun1.domain.com`.
+- Alamat pengguna dibentuk konsisten, misalnya `akun1.tkj-smkn1abang.my.id`.
 - Wildcard DNS diarahkan ke tunnel; tunnel meneruskan permintaan ke reverse proxy lokal.
 - Reverse proxy memilih situs dari header hostname dan hanya meneruskan ke target yang terdaftar di database panel.
 - Untuk PHP, proxy meneruskan file PHP ke socket/pool PHP-FPM milik akun; file statis dibatasi pada `public_html`.
 - Untuk Node.js, tiap situs mendengarkan pada port internal unik. Panel mengalokasikan port dari rentang yang ditentukan dan menyimpannya bersama konfigurasi situs.
 - Firewall memblokir port runtime dan database dari akses publik. Hanya tunnel/reverse proxy dan layanan administrasi yang memang diperlukan yang dapat menjangkaunya.
-- Subdomain tambahan khusus pengguna (misalnya `blog.akun1.domain.com`) dapat ditambahkan kemudian dengan validasi kepemilikan dan aturan wildcard yang jelas.
+- Subdomain tambahan khusus pengguna (misalnya `blog.akun1.tkj-smkn1abang.my.id`) dapat ditambahkan kemudian dengan validasi kepemilikan dan aturan wildcard yang jelas.
 
 ## 7. Pengelola file dan terminal
 
@@ -126,7 +126,7 @@ Terminal tetap menjadi fitur berisiko tinggi karena semua akun berbagi satu LXC 
 ## 8. Database dan phpMyAdmin
 
 - Setiap akun memperoleh database dan user database tersendiri; kredensial antar akun tidak digunakan bersama.
-- phpMyAdmin ditempatkan pada hostname khusus, misalnya `db.domain.com`, di balik autentikasi panel atau akses terbatas. Jangan memublikasikannya tanpa pembatasan dan pembaruan rutin.
+- phpMyAdmin ditempatkan pada hostname khusus, misalnya `db.tkj-smkn1abang.my.id`, di balik autentikasi panel atau akses terbatas. Jangan memublikasikannya tanpa pembatasan dan pembaruan rutin.
 - Koneksi database dari aplikasi hosting dibatasi ke server lokal/jaringan privat. Port database tidak diekspos ke internet.
 - Panel tidak menampilkan kata sandi database lama; hanya menyediakan rotasi kredensial.
 - Backup database dijadwalkan, dienkripsi, dan diuji pemulihannya.
@@ -158,7 +158,7 @@ Terminal tetap menjadi fitur berisiko tinggi karena semua akun berbagi satu LXC 
 - Nginx atau Caddy sebagai reverse proxy.
 - Jenis database (misalnya MariaDB atau PostgreSQL) dan phpMyAdmin jika memilih MySQL/MariaDB.
 - Nilai batas total LXC (CPU, RAM, disk) serta profil kuota resource yang tersedia untuk akun di dalam LXC.
-- Pola subdomain: `akun.domain.com` atau skema lain, dan hostname panel/phpMyAdmin.
+- Pola subdomain: `akun.tkj-smkn1abang.my.id` atau skema lain, dan hostname panel/phpMyAdmin.
 - Kuota awal, versi PHP/Node.js yang tersedia, kebijakan backup, dan masa retensi data.
 - Apakah pengguna boleh menjalankan dependency install dan koneksi jaringan keluar dari terminal/runtime.
 

@@ -10,7 +10,7 @@ Group=hosting-panel
 UMask=0007
 Environment=PROVISIONER_SOCKET=/run/hosting-provisioner.sock
 Environment=HOSTING_ROOT=/srv/hosting
-Environment=HOSTING_DOMAIN=domain.com
+Environment=HOSTING_DOMAIN=tkj-smkn1abang.my.id
 Environment=PHP_FPM_VERSION=8.3
 Environment=PROVISIONER_GROUP=hosting-panel
 EnvironmentFile=/etc/default/hosting-provisioner
