@@ -7,3 +7,4 @@
 /storage/*.key
 /database/*.sqlite
 /bootstrap/cache/*.php
+pesan.txt
