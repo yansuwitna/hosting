@@ -19,7 +19,10 @@ ALLOWED_UID = int(os.environ.get("PROVISIONER_ALLOWED_UID", "-1"))
 MAX_REQUEST = 16_384
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
 SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])$")
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 RESERVED_USERS = {"root", "www-data", "nobody", "mysql", "postgres", "daemon", "bin", "sys", "sync"}
+HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "domain.com").lower()
+PHP_FPM_VERSION = os.environ.get("PHP_FPM_VERSION", "8.3")
 
 
 class ProvisioningError(Exception):
@@ -53,6 +56,143 @@ def database_sql(statement):
     )
 
 
+def write_config(path, content):
+    temporary_path = path + ".new"
+    descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def configure_site(username, subdomain, runtime):
+    if not DOMAIN_RE.fullmatch(HOSTING_DOMAIN):
+        raise ProvisioningError("hosting domain is not configured")
+    if runtime not in {"static", "php"}:
+        raise ProvisioningError("Node.js publishing is not available yet")
+
+    domain = f"{subdomain}.{HOSTING_DOMAIN}"
+    home = os.path.join(HOSTING_ROOT, username)
+    nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
+    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
+    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
+    fpm_socket = f"/run/php/php{PHP_FPM_VERSION}-fpm-{username}.sock"
+    created_paths = []
+
+    if os.path.lexists(nginx_available) or os.path.lexists(nginx_enabled):
+        raise ProvisioningError("website configuration already exists")
+    if runtime == "php" and os.path.lexists(pool_file):
+        raise ProvisioningError("PHP pool configuration already exists")
+
+    if runtime == "php":
+        pool = f"""[hosting_{username}]
+user = {username}
+group = {username}
+listen = {fpm_socket}
+listen.owner = {username}
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 2
+pm.process_idle_timeout = 10s
+pm.max_requests = 500
+clear_env = yes
+security.limit_extensions = .php
+php_admin_flag[display_errors] = off
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 96M
+php_admin_value[max_execution_time] = 60
+php_admin_value[upload_max_filesize] = 16M
+php_admin_value[post_max_size] = 20M
+php_admin_value[error_log] = {home}/logs/php-error.log
+php_admin_value[open_basedir] = {home}:/usr/share/php
+php_admin_value[session.save_path] = {home}/tmp
+php_admin_value[upload_tmp_dir] = {home}/tmp
+php_admin_value[sys_temp_dir] = {home}/tmp
+"""
+    else:
+        pool = None
+
+    php_location = ""
+    if runtime == "php":
+        php_location = f"""
+    location ~ \\.php$ {{
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_pass unix:{fpm_socket};
+    }}
+"""
+    else:
+        php_location = """
+    location ~* \\.php(?:$|/) {
+        return 404;
+    }
+"""
+    try_files = "try_files $uri $uri/ /index.php?$query_string;" if runtime == "php" else "try_files $uri $uri/ =404;"
+    vhost = f"""server {{
+    listen 127.0.0.1:8080;
+    server_name {domain};
+    root {home}/public_html;
+    index {"index.php index.html" if runtime == "php" else "index.html"};
+    server_tokens off;
+
+    location / {{
+        {try_files}
+    }}
+
+    location ~ /\\.(?!well-known).* {{
+        deny all;
+    }}
+
+    location ~* \\.(?:bak|conf|dist|env|ini|log|sh|sql|swp)$ {{
+        deny all;
+    }}
+{php_location}}}
+"""
+
+    try:
+        if pool is not None:
+            write_config(pool_file, pool)
+            created_paths.append(pool_file)
+            run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+        write_config(nginx_available, vhost)
+        created_paths.append(nginx_available)
+        os.symlink(nginx_available, nginx_enabled)
+        created_paths.append(nginx_enabled)
+        run(["/usr/sbin/nginx", "-t"])
+        if pool is not None:
+            run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+        run(["/usr/bin/systemctl", "reload", "nginx"])
+    except Exception:
+        for path in reversed(created_paths):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        try:
+            run(["/usr/sbin/nginx", "-t"])
+            run(["/usr/bin/systemctl", "reload", "nginx"])
+        except Exception:
+            pass
+        if pool is not None:
+            try:
+                run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+                run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+            except Exception:
+                pass
+        raise
+
+
 def validate_request(payload):
     if payload.get("action") != "create_account":
         raise ProvisioningError("unsupported operation")
@@ -70,7 +210,7 @@ def validate_request(payload):
         raise ProvisioningError("invalid subdomain")
 
     runtime = payload.get("runtime")
-    if runtime not in {"static", "php", "node"}:
+    if runtime not in {"static", "php"}:
         raise ProvisioningError("invalid runtime")
 
     return account_id, username, subdomain, runtime
@@ -104,6 +244,7 @@ def create_account(payload):
     database_password = secrets.token_urlsafe(32)
     database_created = False
     database_user_created = False
+    site_configured = False
     user_created = False
 
     try:
@@ -127,6 +268,8 @@ def create_account(payload):
         database_sql(f"CREATE USER {db_account} IDENTIFIED BY {sql_string(database_password)};\n")
         database_user_created = True
         database_sql(f"GRANT ALL PRIVILEGES ON `{database_name}`.* TO {db_account};\n")
+        configure_site(username, subdomain, runtime)
+        site_configured = True
 
         return {
             "ok": True,
@@ -141,6 +284,23 @@ def create_account(payload):
             "status": "provisioned",
         }
     except Exception:
+        if site_configured:
+            try:
+                nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
+                nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
+                pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
+                for path in (nginx_enabled, nginx_available, pool_file):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                run(["/usr/sbin/nginx", "-t"])
+                run(["/usr/bin/systemctl", "reload", "nginx"])
+                if runtime == "php":
+                    run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+                    run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+            except Exception:
+                pass
         if database_created or database_user_created:
             try:
                 if database_user_created:

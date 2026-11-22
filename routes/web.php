@@ -4,6 +4,7 @@ use App\Http\Controllers\Admin\HostingAccountController;
 use App\Http\Controllers\Auth\SessionController;
 use App\Http\Controllers\Auth\PasswordChangeController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\SiteController;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware('guest')->group(function () {
@@ -18,6 +19,7 @@ Route::middleware('auth')->group(function () {
 
     Route::middleware('password.changed')->group(function () {
         Route::get('/', DashboardController::class)->name('dashboard');
+        Route::get('/site', SiteController::class)->name('site');
 
         Route::middleware('can:manage-hosting')->prefix('admin')->name('admin.')->group(function () {
             Route::resource('accounts', HostingAccountController::class)->except(['show', 'edit', 'update']);

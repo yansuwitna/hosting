@@ -6,8 +6,18 @@ Fondasi panel hosting multi-pengguna dengan Laravel, Vue, dan Inertia. Rancangan
 
 - PHP 8.3+ dengan ekstensi Laravel yang diperlukan (PDO SQLite untuk pengembangan; PDO MySQL untuk produksi)
 - Composer
-- Node.js dan npm
+- Node.js 24 LTS dan npm
 - Ubuntu LXC untuk deployment; jangan gunakan environment produksi untuk pengembangan
+
+## Instal dependensi sistem di Ubuntu 24.04 LXC
+
+Workspace ini berjalan di Ubuntu 24.04 LXC, tetapi sandbox tidak mengizinkan perubahan paket sistem di luar `/root/app`. Karena itu saya tidak dapat menjalankan `apt install` langsung. Setelah meninjau skrip, jalankan sendiri di LXC sebagai root:
+
+```sh
+./scripts/install-dependencies.sh
+```
+
+Skrip memasang PHP 8.3/FPM dan ekstensi Laravel, Composer, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS/npm. Skrip menambahkan repository NodeSource dan Cloudflare yang ditandatangani. Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
 
 ## Menjalankan lokal
 
@@ -34,7 +44,9 @@ Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi
 
 - Login panel, pembatasan login, dashboard, dan penggantian kata sandi.
 - Admin dapat membuat akun panel. Jika worker tersedia, pembuatan user Linux, direktori akun, dan database langsung dijalankan; kredensial awal ditampilkan sekali dan akun wajib mengganti kata sandi panel saat masuk pertama kali.
-- Website belum dipublikasikan: reverse proxy, pool PHP-FPM, runtime Node.js, file manager, dan terminal belum dihubungkan.
+- Pengguna dapat melihat status website, runtime, document root, serta nama dan username database pada halaman “Website saya”.
+- Worker menyiapkan virtual host Nginx untuk situs statis/PHP dan pool PHP-FPM per akun. Situs publik baru berfungsi setelah wildcard Tunnel diarahkan ke Nginx dan file website diunggah.
+- File manager, runtime Node.js, dan terminal belum dihubungkan.
 - Jangan memberi proses web Laravel akses root. Worker hanya menerima operasi yang diizinkan melalui Unix socket.
 
 ## Worker provisioning Linux
@@ -52,7 +64,11 @@ sudo install -o root -g root -m 0755 provisioner/worker.py /usr/local/libexec/ho
 
 Jalankan PHP-FPM panel sebagai user khusus `hosting-panel` (bukan `www-data` yang juga menjalankan Nginx); pool tersebut memakai group `hosting-panel`. Ambil UID-nya dengan `id -u hosting-panel`, lalu buat `/etc/default/hosting-provisioner` milik root mode `0600` dengan isi `PROVISIONER_ALLOWED_UID=<UID tersebut>`. Salin `provisioner/hosting-provisioner.service` ke `/etc/systemd/system/`, lalu jalankan `systemctl daemon-reload && systemctl enable --now hosting-provisioner`. Pastikan MariaDB root memakai autentikasi socket lokal. Setelah itu, pasang dependensi Laravel dan jalankan migrasi sebelum mencoba membuat akun.
 
-Worker saat ini menyiapkan Linux user dan database. Ia belum membuat virtual host atau menjalankan PHP-FPM/Node.js untuk situs; status `provisioned` berarti identitas dan database tersedia, bukan bahwa website sudah publik.
+Worker saat ini menyiapkan Linux user, direktori, database, konfigurasi Nginx, dan (untuk runtime PHP) pool PHP-FPM. Status `provisioned` belum menjamin situs dapat diakses sampai DNS wildcard dan konfigurasi Tunnel diarahkan ke `http://127.0.0.1:8080`.
+
+Contoh konfigurasi Tunnel tersedia di `provisioner/cloudflared-config.yml.example`. Gabungkan ingress wildcard `*.domain.com` ke konfigurasi tunnel Anda, ganti domain dan UUID, validasi dengan `cloudflared tunnel ingress validate`, lalu arahkan wildcard DNS ke tunnel. Pastikan rule khusus panel yang mungkin sudah ada ditempatkan sebelum rule wildcard.
+
+Cloudflare `cloudflared` memakai rule ingress hostname wildcard untuk meneruskan subdomain ke layanan lokal, dan konfigurasi ingress harus berakhir dengan rule catch-all. Ikuti [panduan Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/) untuk menggabungkan konfigurasi dengan tunnel yang sudah ada.
 
 ## Produksi
 

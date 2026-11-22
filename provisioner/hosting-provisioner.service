@@ -1,7 +1,7 @@
 [Unit]
 Description=Allow-listed hosting account provisioner
-After=mariadb.service
-Requires=mariadb.service
+After=mariadb.service nginx.service php8.3-fpm.service
+Requires=mariadb.service nginx.service php8.3-fpm.service
 
 [Service]
 Type=simple
@@ -10,6 +10,8 @@ Group=hosting-panel
 UMask=0007
 Environment=PROVISIONER_SOCKET=/run/hosting-provisioner.sock
 Environment=HOSTING_ROOT=/srv/hosting
+Environment=HOSTING_DOMAIN=domain.com
+Environment=PHP_FPM_VERSION=8.3
 Environment=PROVISIONER_GROUP=hosting-panel
 EnvironmentFile=/etc/default/hosting-provisioner
 ExecStart=/usr/bin/python3 /usr/local/libexec/hosting-provisioner.py
@@ -24,7 +26,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/subuid /etc/subgid /srv/hosting
+ReadWritePaths=/etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/subuid /etc/subgid /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/php/8.3/fpm/pool.d /srv/hosting
 
 [Install]
 WantedBy=multi-user.target

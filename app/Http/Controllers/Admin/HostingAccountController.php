@@ -52,7 +52,7 @@ class HostingAccountController extends Controller
             'email' => ['required', 'email', 'max:190', 'unique:users,email'],
             'username' => ['required', 'string', 'min:3', 'max:32', 'regex:/^[a-z_][a-z0-9_-]{2,31}$/', 'unique:hosting_accounts,username'],
             'subdomain' => ['required', 'string', 'min:3', 'max:50', 'regex:/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])$/', 'unique:hosting_accounts,subdomain', Rule::notIn(['www', 'panel', 'admin', 'db', 'mail'])],
-            'runtime' => ['required', Rule::in(['static', 'php', 'node'])],
+            'runtime' => ['required', Rule::in(['static', 'php'])],
             'disk_quota_mb' => ['required', 'integer', 'min:100', 'max:102400'],
         ]);
 
@@ -88,7 +88,7 @@ class HostingAccountController extends Controller
                 'database_username' => $result['database_username'],
                 'database_password' => $result['database_password'],
             ]);
-            $status .= ' User Linux dan database berhasil disiapkan.';
+            $status .= ' User Linux, database, virtual host Nginx, dan pool PHP-FPM (jika dipilih) berhasil disiapkan.';
             $credentials['database_name'] = $result['database_name'];
             $credentials['database_username'] = $result['database_username'];
             $credentials['database_password'] = $result['database_password'];

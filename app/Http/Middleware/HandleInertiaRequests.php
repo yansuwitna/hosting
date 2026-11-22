@@ -16,6 +16,7 @@ class HandleInertiaRequests extends Middleware
             'auth' => [
                 'user' => $request->user()?->only('id', 'name', 'email', 'role'),
             ],
+            'hostingDomain' => config('hosting.domain'),
             'flash' => [
                 'status' => fn () => $request->session()->get('status'),
                 'createdCredentials' => fn () => $request->session()->get('created_credentials'),

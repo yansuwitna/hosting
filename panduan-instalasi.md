@@ -1,0 +1,305 @@
+# Panduan Instalasi Hosting Panel
+
+Panduan ini memasang fondasi panel pada **Ubuntu 24.04 LXC di Proxmox**. Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
+
+> Panel dan worker provisioning masih dalam tahap awal. Worker saat ini membuat user Linux, direktori, database, Nginx virtual host, dan pool PHP-FPM. File manager, Node.js hosting, phpMyAdmin, dan terminal web belum tersedia. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
+
+## 1. Prasyarat
+
+- Ubuntu Server 24.04 LTS di LXC Proxmox, sebaiknya unprivileged dan memakai systemd.
+- Domain yang dikelola Cloudflare, tunnel yang sudah dibuat, dan akses administrator ke konfigurasi tunnel/DNS.
+- Resource LXC ditetapkan di Proxmox. Batas CPU/RAM ini berlaku untuk seluruh LXC, bukan per akun.
+- Akses root pada LXC untuk memasang paket dan membuat service worker.
+- Snapshot/backup LXC sebelum instalasi.
+
+Laravel 13 memerlukan PHP 8.3 atau lebih baru. [Persyaratan resmi Laravel](https://laravel.com/framework/docs/13.x/deployment)
+
+## 2. Pasang paket sistem
+
+Salin proyek ini ke LXC pada `/root/app`, lalu jalankan skrip sebagai root:
+
+```sh
+cd /root/app
+./scripts/install-dependencies.sh
+```
+
+Skrip memasang PHP 8.3/FPM dan ekstensi yang diperlukan, Composer, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS dan npm. Skrip menambahkan repository NodeSource dan Cloudflare dengan signing key; periksa isi skrip sebelum menjalankannya.
+
+Periksa bahwa layanan aktif:
+
+```sh
+systemctl status mariadb nginx php8.3-fpm
+```
+
+Jika systemd tidak berjalan di LXC, hentikan proses instalasi di sini dan benahi konfigurasi LXC. Worker provisioning membutuhkan systemd untuk memuat ulang Nginx dan PHP-FPM.
+
+## 3. Siapkan MariaDB
+
+Buat database khusus untuk data panel dan user database panel. Ganti nilai contoh dengan kata sandi acak yang kuat; jangan menyimpan rahasia di repository.
+
+```sh
+mariadb
+```
+
+Di prompt MariaDB:
+
+```sql
+CREATE DATABASE hosting_panel CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'hosting_panel'@'localhost' IDENTIFIED BY 'GANTI_DENGAN_KATA_SANDI_ACAK_PANJANG';
+GRANT ALL PRIVILEGES ON hosting_panel.* TO 'hosting_panel'@'localhost';
+EXIT;
+```
+
+Worker memakai akun MariaDB `root` melalui Unix socket lokal untuk membuat database per akun. Pastikan autentikasi socket lokal MariaDB untuk root berfungsi:
+
+```sh
+mariadb --protocol=socket --user=root -e 'SELECT 1;'
+```
+
+Jangan membuka port MariaDB ke internet. Website pengguna memakai user database masing-masing yang hanya memiliki hak pada databasenya.
+
+## 4. Buat user layanan panel
+
+User PHP-FPM panel harus berbeda dari `www-data` dan berbeda dari user website. Worker hanya menerima koneksi dari UID user panel ini.
+
+```sh
+groupadd --system hosting-panel
+useradd --system --no-create-home --home-dir /var/lib/hosting-panel \
+  --shell /usr/sbin/nologin --gid hosting-panel hosting-panel
+install -d -o root -g root -m 0711 /srv/hosting
+```
+
+## 5. Pasang kode aplikasi
+
+Contoh ini mengasumsikan source berada di `/root/app`. Aplikasi diletakkan di `/var/www/hosting-panel`, agar Nginx dapat mengaksesnya tanpa melewati direktori privat `/root`.
+
+```sh
+install -d -o hosting-panel -g hosting-panel -m 0750 /var/www/hosting-panel
+rsync -a \
+  --exclude='.git' \
+  --exclude='.env' \
+  --exclude='vendor' \
+  --exclude='node_modules' \
+  --exclude='public/build' \
+  /root/app/ /var/www/hosting-panel/
+chown -R hosting-panel:hosting-panel /var/www/hosting-panel
+```
+
+Salin konfigurasi awal dan edit `.env`:
+
+```sh
+cp /var/www/hosting-panel/.env.example /var/www/hosting-panel/.env
+chown hosting-panel:hosting-panel /var/www/hosting-panel/.env
+chmod 0600 /var/www/hosting-panel/.env
+```
+
+Atur paling sedikit nilai berikut:
+
+```dotenv
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://panel.domain.com
+APP_LOCALE=id
+
+HOSTING_DOMAIN=domain.com
+PROVISIONER_SOCKET=/run/hosting-provisioner.sock
+
+DB_CONNECTION=mariadb
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=hosting_panel
+DB_USERNAME=hosting_panel
+DB_PASSWORD=GANTI_DENGAN_KATA_SANDI_DATABASE_PANEL
+
+SESSION_DRIVER=file
+SESSION_ENCRYPT=true
+SESSION_SECURE_COOKIE=true
+CACHE_STORE=file
+QUEUE_CONNECTION=sync
+```
+
+Ganti `domain.com`, `panel.domain.com`, dan kata sandi dengan nilai milik Anda.
+
+## 6. Pasang dependensi dan inisialisasi Laravel
+
+Jalankan Composer, npm, dan Artisan sebagai user panel, bukan root:
+
+```sh
+sudo -u hosting-panel -- bash -c '
+  cd /var/www/hosting-panel &&
+  composer install --no-dev --optimize-autoloader &&
+  npm install &&
+  npm run build &&
+  php artisan key:generate &&
+  php artisan migrate --force
+'
+```
+
+Kembalikan kode aplikasi ke root-owned agar proses panel tidak dapat mengubah source. Beri user panel hak tulis hanya pada storage dan cache Laravel:
+
+```sh
+chown -R root:hosting-panel /var/www/hosting-panel
+find /var/www/hosting-panel -type d -exec chmod 0750 {} +
+find /var/www/hosting-panel -type f -exec chmod 0640 {} +
+chown -R hosting-panel:hosting-panel \
+  /var/www/hosting-panel/storage \
+  /var/www/hosting-panel/bootstrap/cache
+chmod -R u+rwX,g+rwX \
+  /var/www/hosting-panel/storage \
+  /var/www/hosting-panel/bootstrap/cache
+```
+
+Nginx perlu membaca asset statis di `public`, tetapi tidak perlu membaca source PHP panel. Beri akses baca ke user Nginx hanya pada `public`:
+
+```sh
+setfacl -m u:www-data:--x /var/www/hosting-panel
+setfacl -m u:www-data:--x /var/www/hosting-panel/public
+setfacl -R -m u:www-data:rX /var/www/hosting-panel/public/build
+```
+
+Jika build frontend diulang, terapkan kembali ACL pada `public/build`. ACL ini memberi Nginx akses ke asset hasil build tanpa memberi akses baca ke source PHP panel.
+
+## 7. Buat admin pertama
+
+```sh
+sudo -u hosting-panel -- bash -c \
+  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin@domain.com "Administrator"'
+```
+
+Perintah meminta kata sandi di terminal. Setelah login, buka `https://panel.domain.com/login`.
+
+## 8. Siapkan PHP-FPM untuk panel
+
+Buat `/etc/php/8.3/fpm/pool.d/hosting-panel.conf`:
+
+```ini
+[hosting-panel]
+user = hosting-panel
+group = hosting-panel
+listen = /run/php/php8.3-fpm-hosting-panel.sock
+listen.owner = hosting-panel
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 2
+pm.process_idle_timeout = 10s
+pm.max_requests = 500
+clear_env = yes
+php_admin_flag[display_errors] = off
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 192M
+php_admin_value[upload_max_filesize] = 16M
+php_admin_value[post_max_size] = 20M
+```
+
+Jangan masukkan user panel ke grup `www-data`. Socket FPM dapat dimiliki oleh `hosting-panel` dan memakai grup `www-data` agar Nginx dapat mengaksesnya.
+
+## 9. Siapkan Nginx untuk panel
+
+Buat `/etc/nginx/sites-available/hosting-panel.conf`:
+
+```nginx
+server {
+    listen 127.0.0.1:8080;
+    server_name panel.domain.com;
+    root /var/www/hosting-panel/public;
+    index index.php;
+    server_tokens off;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_pass unix:/run/php/php8.3-fpm-hosting-panel.sock;
+    }
+
+    location ~ /\.(?!well-known).* {
+        deny all;
+    }
+}
+```
+
+Aktifkan site dan periksa konfigurasi:
+
+```sh
+ln -s /etc/nginx/sites-available/hosting-panel.conf \
+  /etc/nginx/sites-enabled/hosting-panel.conf
+php-fpm8.3 -t
+nginx -t
+systemctl reload php8.3-fpm nginx
+```
+
+Skrip instalasi sudah menambahkan default virtual host lokal pada `127.0.0.1:8080` yang mengembalikan 404 jika hostname tidak cocok.
+
+## 10. Pasang worker provisioning
+
+Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan kodenya sudah ditinjau.
+
+```sh
+groupadd --system hosting-panel 2>/dev/null || true
+install -o root -g root -m 0755 \
+  /root/app/provisioner/worker.py \
+  /usr/local/libexec/hosting-provisioner.py
+id -u hosting-panel
+```
+
+Buat `/etc/default/hosting-provisioner` milik root dengan mode `0600`. Isi `PROVISIONER_ALLOWED_UID` dengan UID yang ditampilkan oleh perintah terakhir:
+
+```sh
+printf 'PROVISIONER_ALLOWED_UID=%s\n' "$(id -u hosting-panel)" \
+  > /etc/default/hosting-provisioner
+chown root:root /etc/default/hosting-provisioner
+chmod 0600 /etc/default/hosting-provisioner
+```
+
+Edit `/etc/systemd/system/hosting-provisioner.service` dari file `provisioner/hosting-provisioner.service`. Pastikan `HOSTING_DOMAIN=domain.com` sesuai domain Anda. Aktifkan worker:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now hosting-provisioner
+systemctl status hosting-provisioner
+```
+
+Pembuatan akun PHP membutuhkan MariaDB, Nginx, dan PHP-FPM aktif. Worker membuat user Linux tanpa login SSH, direktori `public_html`, database privat, virtual host Nginx, dan pool PHP-FPM jika runtime PHP dipilih. Kuota disk yang diisi pada panel saat ini hanya dicatat dan belum ditegakkan.
+
+## 11. Hubungkan Cloudflare Tunnel
+
+Worker dan Nginx melayani akun pada `127.0.0.1:8080`. Gabungkan rule berikut ke konfigurasi tunnel yang sudah ada; jangan menimpa UUID atau file kredensial tunnel Anda.
+
+```yaml
+ingress:
+  - hostname: panel.domain.com
+    service: http://127.0.0.1:8080
+  - hostname: "*.domain.com"
+    service: http://127.0.0.1:8080
+  - service: http_status:404
+```
+
+Rule hostname khusus panel diletakkan sebelum wildcard. Ganti domain, validasi konfigurasi, buat/atur DNS untuk `panel.domain.com` dan `*.domain.com`, lalu muat ulang service tunnel. Cloudflare mendukung wildcard hostname pada konfigurasi ingress dan mewajibkan catch-all rule di akhir konfigurasi. [Dokumentasi ingress Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/)
+
+## 12. Pemeriksaan awal
+
+Periksa layanan dan origin lokal:
+
+```sh
+systemctl status mariadb nginx php8.3-fpm hosting-provisioner
+curl -i -H 'Host: panel.domain.com' http://127.0.0.1:8080/up
+```
+
+Setelah DNS/Tunnel aktif, buka `https://panel.domain.com/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan. Kredensial panel dan database akun ditampilkan sekali; salin dan sampaikan melalui kanal aman.
+
+## 13. Fitur yang belum tersedia
+
+- File manager untuk unggah dan mengelola file website.
+- Runtime dan pengelolaan proses Node.js.
+- phpMyAdmin dan rotasi kredensial database dari panel.
+- Terminal web.
+- Kuota disk per akun dan pembagian CPU/RAM per akun. CPU/RAM hanya dibatasi bersama pada tingkat LXC.
+- Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
+
+Jangan membuka pendaftaran umum atau terminal web sebelum fitur isolasi dan pembatasan tersebut selesai ditinjau.
