@@ -2,7 +2,7 @@
 
 Panduan ini memasang fondasi panel pada **Ubuntu 24.04 LXC di Proxmox**. Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 
-> Panel dan worker provisioning masih dalam tahap awal. Worker saat ini membuat user Linux, direktori, database, Nginx virtual host, dan pool PHP-FPM. File manager, Node.js hosting, phpMyAdmin, dan terminal web belum tersedia. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
+> Panel dan worker provisioning masih dalam tahap awal. Worker saat ini membuat user Linux, direktori, database, Nginx virtual host, dan pool PHP-FPM. phpMyAdmin dapat dipasang terpisah dengan panduan di bawah, tetapi belum terintegrasi ke panel. File manager, Node.js hosting, dan terminal web belum tersedia. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
 
 ## 1. Prasyarat
 
@@ -236,7 +236,64 @@ systemctl reload php8.3-fpm nginx
 
 Skrip instalasi sudah menambahkan default virtual host lokal pada `127.0.0.1:8000` yang mengembalikan 404 jika hostname tidak cocok.
 
-## 10. Pasang worker provisioning
+## 10. Pasang phpMyAdmin
+
+Bagian ini menerbitkan phpMyAdmin di `https://db.tkj-smkn1abang.my.id` melalui Nginx dan Cloudflare Tunnel. Lindungi hostname ini dengan **Cloudflare Access** dan izinkan hanya akun administrator sebelum mengaktifkan DNS/route. Jangan membuka phpMyAdmin tanpa autentikasi Access ke internet.
+
+Pasang paket:
+
+```sh
+apt update
+apt install -y phpmyadmin
+```
+
+Saat dialog paket muncul, jangan pilih Apache sebagai web server karena situs akan dilayani Nginx. Konfigurasi database phpMyAdmin melalui `dbconfig-common` boleh diaktifkan; ini hanya menyiapkan penyimpanan internal phpMyAdmin. Login database tetap menggunakan user MariaDB masing-masing, bukan user internal tersebut.
+
+Buat `/etc/nginx/sites-available/phpmyadmin.conf`:
+
+```nginx
+server {
+    listen 127.0.0.1:8000;
+    server_name db.tkj-smkn1abang.my.id;
+    root /usr/share/phpmyadmin;
+    index index.php;
+    server_tokens off;
+
+    location ^~ /setup {
+        deny all;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+    }
+
+    location ~ /\.(?!well-known).* {
+        deny all;
+    }
+}
+```
+
+Aktifkan dan periksa konfigurasinya:
+
+```sh
+ln -s /etc/nginx/sites-available/phpmyadmin.conf \
+  /etc/nginx/sites-enabled/phpmyadmin.conf
+nginx -t
+systemctl reload nginx
+curl -i -H 'Host: db.tkj-smkn1abang.my.id' http://127.0.0.1:8000/
+```
+
+Pastikan ingress wildcard Tunnel `*.tkj-smkn1abang.my.id` meneruskan request ke `http://127.0.0.1:8000` dan DNS hostname `db` diarahkan ke Tunnel. Jika memakai rule ingress khusus hostname, letakkan sebelum rule wildcard. Verifikasi login di `https://db.tkj-smkn1abang.my.id` setelah Access aktif. Gunakan user MariaDB yang hanya memiliki hak pada database terkait; jangan gunakan akun root untuk penggunaan rutin.
+
+## 11. Pasang worker provisioning
 
 Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan source proyek tersedia di `/root/app` pada LXC. Semua path perintah di bawah ini diawali `/`, sehingga tetap benar meski direktori aktif shell Anda adalah `/etc/cloudflared` atau direktori lain.
 
@@ -271,7 +328,7 @@ systemctl status hosting-provisioner
 
 Pembuatan akun PHP membutuhkan MariaDB, Nginx, dan PHP-FPM aktif. Worker membuat user Linux tanpa login SSH, direktori `public_html`, database privat, virtual host Nginx, dan pool PHP-FPM jika runtime PHP dipilih. Kuota disk yang diisi pada panel saat ini hanya dicatat dan belum ditegakkan.
 
-## 11. Hubungkan Cloudflare Tunnel
+## 12. Hubungkan Cloudflare Tunnel
 
 Bagian ini memakai **locally-managed tunnel**: konfigurasi tunnel disimpan di LXC dan `cloudflared` meneruskan semua request domain ke Nginx lokal pada `127.0.0.1:8000`. Jangan membuat published application route di dashboard yang mengarahkan hostname yang sama ke origin lain.
 
@@ -351,7 +408,7 @@ Pastikan status tunnel **Healthy** pada **Cloudflare Dashboard â†’ Networking â†
 
 Cloudflare Tunnel membuat koneksi keluar dari LXC; origin Nginx tidak perlu dibuka langsung ke internet. Lihat [panduan tunnel lokal Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/) dan [aturan ingress](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/).
 
-## 12. Pemeriksaan awal
+## 13. Pemeriksaan awal
 
 Periksa layanan dan origin lokal:
 
@@ -362,11 +419,11 @@ curl -i -H 'Host: panel.tkj-smkn1abang.my.id' http://127.0.0.1:8000/up
 
 Setelah DNS/Tunnel aktif, buka `https://panel.tkj-smkn1abang.my.id/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan. Kredensial panel dan database akun ditampilkan sekali; salin dan sampaikan melalui kanal aman.
 
-## 13. Fitur yang belum tersedia
+## 14. Fitur yang belum tersedia
 
 - File manager untuk unggah dan mengelola file website.
 - Runtime dan pengelolaan proses Node.js.
-- phpMyAdmin dan rotasi kredensial database dari panel.
+- Integrasi phpMyAdmin dan rotasi kredensial database dari panel.
 - Terminal web.
 - Kuota disk per akun dan pembagian CPU/RAM per akun. CPU/RAM hanya dibatasi bersama pada tingkat LXC.
 - Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
