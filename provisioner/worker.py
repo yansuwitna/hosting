@@ -891,8 +891,10 @@ def validate_user_databases(username, databases):
         if (not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,63}", name)
                 or not name.startswith(database_prefixes)):
             raise ProvisioningError("database name does not belong to this hosting user")
-        if (not isinstance(db_user, str) or not re.fullmatch(r"[a-z][a-z0-9_]{2,31}", db_user)
-                or not db_user.startswith(user_prefix)):
+        same_name_user = isinstance(db_user, str) and db_user == name and len(db_user) <= 32
+        legacy_user = (isinstance(db_user, str) and re.fullmatch(r"[a-z][a-z0-9_]{2,31}", db_user)
+                       and db_user.startswith(user_prefix))
+        if not (same_name_user or legacy_user):
             raise ProvisioningError("database username does not belong to this hosting user")
         if name in seen_names or db_user in seen_users:
             raise ProvisioningError("duplicate database cleanup entry")
@@ -912,15 +914,20 @@ def validate_database_payload(payload):
             or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,63}", database_name)
             or not database_name.startswith(database_prefixes)):
         raise ProvisioningError("database name does not belong to this hosting user")
-    if (not isinstance(database_username, str)
-            or not re.fullmatch(r"[a-z][a-z0-9_]{2,31}", database_username)
-            or not database_username.startswith(user_prefix)):
+    same_name_user = (isinstance(database_username, str) and database_username == database_name
+                      and len(database_username) <= 32)
+    legacy_user = (isinstance(database_username, str)
+                   and re.fullmatch(r"[a-z][a-z0-9_]{2,31}", database_username)
+                   and database_username.startswith(user_prefix))
+    if not (same_name_user or legacy_user):
         raise ProvisioningError("database username does not belong to this hosting user")
     return database_name, database_username
 
 
 def create_hosting_database(payload):
     database_name, database_username = validate_database_payload(payload)
+    if database_name != database_username or len(database_name) > 32:
+        raise ProvisioningError("new database name and username must match and be at most 32 characters")
     password = payload.get("database_password")
     if not isinstance(password, str) or len(password) < 12 or len(password) > 256 or "\x00" in password:
         raise ProvisioningError("database password is invalid")

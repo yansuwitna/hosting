@@ -20,7 +20,7 @@ class HostingToolsController extends Controller
 
         return Inertia::render('Portal/PhpMyAdmin', [
             'user' => $user->only('username', 'nama', 'email', 'status'),
-            'databases' => HostingDatabase::query()->where('username', $user->username)->get(['id', 'database_name', 'database_username', 'created_at']),
+            'databases' => HostingDatabase::query()->where('username', $user->username)->get(['id', 'database_name', 'created_at']),
             'url' => config('hosting.phpmyadmin_url'),
             'ssoUrl' => ($databaseAccount || $firstDatabase) ? route('portal.phpmyadmin.open') : null,
             'ssoReady' => (bool) ($databaseAccount || $firstDatabase),

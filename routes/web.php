@@ -10,6 +10,7 @@ use App\Http\Controllers\PortalDashboardController;
 use App\Http\Controllers\Portal\DatabaseManagementController;
 use App\Http\Controllers\Portal\DomainManagementController;
 use App\Http\Controllers\Portal\FileManagerController;
+use App\Http\Controllers\Portal\GitHubController;
 use App\Http\Controllers\Portal\HostingToolsController;
 use App\Http\Controllers\Portal\ProfileController;
 use App\Http\Controllers\PublicApiController;
@@ -72,6 +73,10 @@ Route::middleware('auth:portal')->group(function () {
         Route::delete('/files', [FileManagerController::class, 'delete'])->name('files.delete');
         Route::post('/files/transfer', [FileManagerController::class, 'transfer'])->name('files.transfer');
         Route::get('/terminal', [HostingToolsController::class, 'terminal'])->name('terminal');
+        Route::get('/github', [GitHubController::class, 'index'])->name('github');
+        Route::post('/github', [GitHubController::class, 'store'])->name('github.store');
+        Route::post('/github/{repository}/pull', [GitHubController::class, 'pull'])->whereNumber('repository')->name('github.pull');
+        Route::delete('/github/{repository}', [GitHubController::class, 'destroy'])->whereNumber('repository')->name('github.destroy');
         Route::get('/profile', [ProfileController::class, 'show'])->name('profile');
         Route::put('/profile', [ProfileController::class, 'update'])->name('profile.update');
         Route::put('/profile/password', [ProfileController::class, 'changePassword'])->name('profile.password');

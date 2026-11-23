@@ -10,7 +10,6 @@ use App\Services\HostingProvisioner;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -24,9 +23,10 @@ class DatabaseManagementController extends Controller
 
         return Inertia::render('Portal/Databases', [
             'user' => $user->only('username', 'nama', 'email', 'status'),
-            'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'username', 'database_name', 'database_username', 'created_at']),
+            'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'username', 'database_name', 'created_at']),
             'databaseQuota' => $user->hostingSettings?->database_quota ?? 0,
             'databasePrefix' => strtolower($user->username).'_',
+            'databaseNameLimit' => max(0, 32 - strlen(strtolower($user->username).'_')),
             'pmaUrl' => config('hosting.phpmyadmin_url'),
         ]);
     }
@@ -45,9 +45,13 @@ class DatabaseManagementController extends Controller
         }
 
         $prefix = strtolower($user->username).'_';
-        $slug = strtolower(substr($data['database_name'], 0, max(1, 64 - strlen($prefix))));
+        $maxSlugLength = 32 - strlen($prefix);
+        if ($maxSlugLength < 3) {
+            return back()->withErrors(['database_name' => 'Username terlalu panjang untuk membuat nama database maksimal 32 karakter.']);
+        }
+        $slug = strtolower(substr($data['database_name'], 0, $maxSlugLength));
         $databaseName = $prefix.$slug;
-        $databaseUser = 'h'.substr(hash('sha256', $user->username), 0, 10).'_'.Str::lower(Str::random(5));
+        $databaseUser = $databaseName;
 
         if (HostingDatabase::query()->where('database_name', $databaseName)->exists()) {
             return back()->withErrors(['database_name' => 'Nama database sudah digunakan. Pilih nama lain.']);

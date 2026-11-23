@@ -15,7 +15,7 @@ const links = [
     { label: 'Database', href: '/akun/databases', icon: Database },
     { label: 'phpMyAdmin', href: '/akun/phpmyadmin/open', icon: Network },
     { label: 'File Manager', href: '/akun/files', icon: FileText },
-    { label: 'GitHub', href: 'https://github.com', icon: GitBranch, external: true },
+    { label: 'GitHub', href: '/akun/github', icon: GitBranch },
     { label: 'Web Terminal', href: '/akun/terminal', icon: Terminal },
     { label: 'Profil Saya', href: '/akun/profile', icon: UserRound },
 ];

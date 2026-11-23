@@ -71,7 +71,7 @@ class PortalUserController extends Controller
             'settings' => $settings?->only('disk_quota', 'disk_used', 'database_quota', 'domain_quota', 'status'),
             'fileCount' => $files->countFiles($user->username),
             'domains' => HostingDomain::query()->where('username', $user->username)->latest()->get(['id', 'subdomain', 'root_domain', 'document_root', 'status', 'ssl_status', 'created_at']),
-            'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'database_name', 'database_username', 'created_at']),
+            'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'database_name', 'created_at']),
             'activities' => $user->activities()->latest('created_at')->paginate(25)->withQueryString(),
         ]);
     }
