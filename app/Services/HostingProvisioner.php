@@ -15,7 +15,13 @@ class HostingProvisioner
             throw new RuntimeException('Layanan provisioning tidak tersedia.');
         }
 
-        stream_set_timeout($connection, ($payload['action'] ?? null) === 'delete_user' ? 300 : 20);
+        $action = $payload['action'] ?? null;
+        $timeout = match ($action) {
+            'delete_user', 'github_clone', 'github_pull' => 300,
+            'terminal_exec' => 190,
+            default => 30,
+        };
+        stream_set_timeout($connection, $timeout);
         $encoded = json_encode($payload, JSON_THROW_ON_ERROR);
         if (strlen($encoded) > 1_000_000) {
             fclose($connection);

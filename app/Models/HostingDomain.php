@@ -9,7 +9,7 @@ class HostingDomain extends Model
 {
     protected $table = 'tbl_domain';
 
-    protected $fillable = ['username', 'subdomain', 'root_domain', 'document_root', 'runtime', 'node_port', 'status', 'ssl_status'];
+    protected $fillable = ['username', 'subdomain', 'root_domain', 'document_root', 'runtime', 'runtime_version', 'node_port', 'status', 'ssl_status'];
 
     public function user(): BelongsTo
     {

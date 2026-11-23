@@ -2,7 +2,7 @@
 
 Panduan ini memasang fondasi panel pada **Ubuntu 24.04 LXC di Proxmox**. Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 
-> Panel dan worker provisioning sudah mendukung pembuatan user Linux, direktori akun, manajemen domain/subdomain (PHP & statis), manajemen database MariaDB, **File Manager**, **Deploy GitHub**, dan **phpMyAdmin Dual-Login (Login Manual + Panel SSO)**. Runtime Node.js dan terminal web masih dalam pengembangan. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
+> Panel dan worker provisioning sudah mendukung pembuatan user Linux, direktori akun, manajemen domain/subdomain (**PHP multi-versi**, **Node.js terisolasi**, dan **Statis**), manajemen database MariaDB, **File Explorer** (terbuka di tab baru, upload hingga 20 MB, ZIP/Extract, preview gambar, editor kode), **Deploy GitHub**, **Cron Job**, **Web Terminal terisolasi** (`composer`, `npm`, `php artisan`), dan **phpMyAdmin Dual-Login (Login Manual + Panel SSO)**. LXC berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
 
 ## 1. Prasyarat
 
@@ -23,7 +23,7 @@ cd /root/app
 ./scripts/install-dependencies.sh
 ```
 
-Skrip memasang PHP 8.3/FPM dan ekstensi yang diperlukan, Composer, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS dan npm. Skrip menambahkan repository NodeSource dan Cloudflare dengan signing key; periksa isi skrip sebelum menjalankannya.
+Skrip memasang PHP 8.3/FPM dan ekstensi yang diperlukan, Composer, `git`, `acl`, `rsync`, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS dan npm. Skrip menambahkan repository NodeSource dan Cloudflare dengan signing key; periksa isi skrip sebelum menjalankannya.
 
 Periksa bahwa layanan aktif:
 
@@ -167,12 +167,14 @@ Jika build frontend diulang, terapkan kembali ACL pada `public/build`. ACL ini m
 
 ## 7. Buat admin pertama
 
+Format perintah adalah `hosting:create-admin {username} {name} {email}` (3 argumen):
+
 ```sh
 sudo -u hosting-panel -- bash -c \
-  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin@tkj-smkn1abang.my.id "Administrator"'
+  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin "Administrator" admin@DOMAIN_ANDA'
 ```
 
-Perintah meminta kata sandi di terminal. Setelah login, buka `https://panel.tkj-smkn1abang.my.id/login`.
+Perintah meminta kata sandi (minimal 12 karakter) secara interaktif di terminal. Setelah selesai, buka `https://DOMAIN_ANDA/login`.
 
 ## 8. Siapkan PHP-FPM untuk panel
 
@@ -194,8 +196,9 @@ clear_env = yes
 php_admin_flag[display_errors] = off
 php_admin_flag[log_errors] = on
 php_admin_value[memory_limit] = 192M
-php_admin_value[upload_max_filesize] = 16M
-php_admin_value[post_max_size] = 20M
+php_admin_value[max_execution_time] = 190
+php_admin_value[upload_max_filesize] = 20M
+php_admin_value[post_max_size] = 25M
 ```
 
 Jangan masukkan user panel ke grup `www-data`. Socket FPM dapat dimiliki oleh `hosting-panel` dan memakai grup `www-data` agar Nginx dapat mengaksesnya.
@@ -219,6 +222,7 @@ server {
     index index.php;
     server_tokens off;
     autoindex off;
+    client_max_body_size 25M;
 
     location / {
         try_files $uri $uri/ /index.php?$query_string;
@@ -229,6 +233,7 @@ server {
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         fastcgi_param HTTP_PROXY "";
+        fastcgi_read_timeout 190s;
         # WAJIB diarahkan ke pool khusus hosting-panel, BUKAN pool user tenant!
         fastcgi_pass unix:/run/php/php8.3-fpm-hosting-panel.sock;
     }
@@ -306,6 +311,7 @@ server {
     root /usr/share/phpmyadmin;
     index index.php;
     server_tokens off;
+    client_max_body_size 25M;
 
     location ^~ /setup {
         deny all;
@@ -375,6 +381,7 @@ test -f /root/app/provisioner/worker.py || {
 }
 install -d -o root -g root -m 0755 /usr/local/libexec
 install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+install -o root -g root -m 0755 /root/app/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
 install -o root -g root -m 0644 /root/app/provisioner/hosting-provisioner.service /etc/systemd/system/hosting-provisioner.service
 id -u hosting-panel
 ```
@@ -388,23 +395,43 @@ chown root:root /etc/default/hosting-provisioner
 chmod 0600 /etc/default/hosting-provisioner
 ```
 
-Unit service sudah disalin dari proyek dan memakai `HOSTING_DOMAIN=tkj-smkn1abang.my.id`. Jika domain atau lokasi source berbeda, sesuaikan file unit tersebut sebelum menjalankan perintah berikut. Aktifkan worker:
+Sesuaikan `HOSTING_DOMAIN` dan `HOSTING_ENV_FILE` pada `/etc/systemd/system/hosting-provisioner.service` agar cocok dengan domain dan lokasi instalasi aplikasi di VPS Anda (`/var/www/hosting-panel/.env`), lalu aktifkan worker:
 
 ```sh
+sed -i 's|^Environment=HOSTING_DOMAIN=.*|Environment=HOSTING_DOMAIN=DOMAIN_ANDA|' \
+  /etc/systemd/system/hosting-provisioner.service
+sed -i 's|^Environment=HOSTING_ENV_FILE=.*|Environment=HOSTING_ENV_FILE=/var/www/hosting-panel/.env|' \
+  /etc/systemd/system/hosting-provisioner.service
 systemctl daemon-reload
 systemctl enable --now hosting-provisioner
 systemctl status hosting-provisioner
 ```
 
-Pembuatan akun PHP membutuhkan MariaDB, Nginx, dan PHP-FPM aktif. Worker membuat user Linux tanpa login SSH, direktori `public_html`, database privat, virtual host Nginx, dan pool PHP-FPM jika runtime PHP dipilih. Kuota disk yang diisi pada panel saat ini hanya dicatat dan belum ditegakkan.
+Worker menyiapkan user Linux tanpa login SSH, direktori `/home/<user>/public_html` (beserta ACL File Manager), database MariaDB privat, virtual host Nginx, pool PHP-FPM (untuk runtime **PHP**), serta systemd service `hosting-node-<domain_id>.service` + reverse proxy Nginx (untuk runtime **Node.js**).
+
+### 11.1 (Opsional) Menambah Multi-Versi PHP & Node.js
+
+Halaman **Domain & Subdomain** otomatis mendeteksi semua versi PHP-FPM dan Node.js yang terpasang di VPS:
+
+- **Menambah versi PHP lain (misalnya PHP 8.2 / 8.4):**
+  ```sh
+  apt install -y software-properties-common
+  add-apt-repository -y ppa:ondrej/php
+  apt update
+  apt install -y php8.2-fpm php8.2-cli php8.2-mysql php8.2-mbstring php8.2-xml php8.2-curl php8.2-zip
+  systemctl enable --now php8.2-fpm
+  ```
+  Setelah `php8.2-fpm` aktif, **PHP 8.2** otomatis muncul di dropdown pilihan versi PHP.
+- **Menambah versi Node.js lain (misalnya Node.js 20 / 22):**
+  Ekstrak rilis resmi binary Node.js ke `/opt/node-20/` atau `/opt/node-22/` sehingga file eksekusinya ada di `/opt/node-20/bin/node`. Panel dan worker akan otomatis mendeteksi dan menampilkannya di pilihan versi Node.js.
 
 ## 12. Hubungkan Cloudflare Tunnel
 
 Bagian ini memakai **locally-managed tunnel**: konfigurasi tunnel disimpan di LXC dan `cloudflared` meneruskan semua request domain ke Nginx lokal pada `127.0.0.1:8000`. Jangan membuat published application route di dashboard yang mengarahkan hostname yang sama ke origin lain.
 
-### 11.1 Buat tunnel di LXC
+### 12.1 Buat tunnel di LXC
 
-Pastikan paket `cloudflared` dari langkah 2 sudah terpasang. Jalankan login sebagai root; perintah menampilkan URL untuk mengotorisasi akun Cloudflare. Buka URL itu pada browser Anda dan pilih domain `tkj-smkn1abang.my.id`:
+Pastikan paket `cloudflared` dari langkah 2 sudah terpasang. Jalankan login sebagai root; perintah menampilkan URL untuk mengotorisasi akun Cloudflare. Buka URL itu pada browser Anda dan pilih `DOMAIN_ANDA`:
 
 ```sh
 cloudflared tunnel login
@@ -424,29 +451,29 @@ install -o root -g root -m 0600 \
 
 Ganti `UUID_TUNNEL` pada nama file dengan UUID yang sebenarnya.
 
-### 11.2 Atur DNS domain ke tunnel
+### 12.2 Atur DNS domain ke tunnel
 
-Buat record DNS tunnel untuk hostname panel dan wildcard akun hosting:
+Buat record DNS tunnel untuk domain utama (apex) dan wildcard subdomain (mencakup `db.DOMAIN_ANDA`, `panel.DOMAIN_ANDA`, serta seluruh subdomain akun hosting):
 
 ```sh
-cloudflared tunnel route dns hosting-lxc panel.tkj-smkn1abang.my.id
-cloudflared tunnel route dns hosting-lxc '*.tkj-smkn1abang.my.id'
+cloudflared tunnel route dns hosting-lxc DOMAIN_ANDA
+cloudflared tunnel route dns hosting-lxc '*.DOMAIN_ANDA'
 ```
 
-Jika perintah wildcard tidak membuat record, buka **Cloudflare Dashboard → DNS → Records** dan buat record `CNAME` dengan nama `*` yang menunjuk ke `<UUID_TUNNEL>.cfargotunnel.com`, dengan proxy Cloudflare aktif. Pastikan zone `tkj-smkn1abang.my.id` memang aktif di akun Cloudflare dan tidak ada record yang bertabrakan. Wildcard ini mencakup `akun1.tkj-smkn1abang.my.id`; tidak mencakup hostname bertingkat seperti `blog.akun1.tkj-smkn1abang.my.id`.
+Jika perintah wildcard tidak membuat record, buka **Cloudflare Dashboard → DNS → Records** dan buat record `CNAME` dengan nama `*` yang menunjuk ke `<UUID_TUNNEL>.cfargotunnel.com`, dengan proxy Cloudflare aktif. Pastikan zone `DOMAIN_ANDA` aktif di akun Cloudflare dan tidak ada record yang bertabrakan. Wildcard ini mencakup `akun1.DOMAIN_ANDA` dan `db.DOMAIN_ANDA`; tidak mencakup hostname bertingkat seperti `blog.akun1.DOMAIN_ANDA`.
 
-### 11.3 Buat konfigurasi ingress
+### 12.3 Buat konfigurasi ingress
 
-Buat `/etc/cloudflared/config.yml`, ganti `UUID_TUNNEL` dengan UUID tunnel sebenarnya:
+Buat `/etc/cloudflared/config.yml`, ganti `UUID_TUNNEL` dan `DOMAIN_ANDA`:
 
 ```yaml
 tunnel: UUID_TUNNEL
 credentials-file: /etc/cloudflared/UUID_TUNNEL.json
 
 ingress:
-  - hostname: panel.tkj-smkn1abang.my.id
+  - hostname: DOMAIN_ANDA
     service: http://127.0.0.1:8000
-  - hostname: "*.tkj-smkn1abang.my.id"
+  - hostname: "*.DOMAIN_ANDA"
     service: http://127.0.0.1:8000
   - service: http_status:404
 ```
@@ -457,13 +484,14 @@ Lindungi konfigurasi dan validasi bahwa hostname cocok ke origin lokal:
 chown root:root /etc/cloudflared/config.yml
 chmod 0600 /etc/cloudflared/config.yml
 cloudflared tunnel ingress validate
-cloudflared tunnel ingress rule https://panel.tkj-smkn1abang.my.id
-cloudflared tunnel ingress rule https://akun1.tkj-smkn1abang.my.id
+cloudflared tunnel ingress rule https://DOMAIN_ANDA
+cloudflared tunnel ingress rule https://db.DOMAIN_ANDA
+cloudflared tunnel ingress rule https://akun1.DOMAIN_ANDA
 ```
 
-Hostname panel harus berada sebelum wildcard, dan rule `http_status:404` harus menjadi rule terakhir. Wildcard ingress cocok untuk subdomain satu tingkat.
+Domain utama harus berada sebelum wildcard, dan rule `http_status:404` harus menjadi rule terakhir.
 
-### 11.4 Jalankan tunnel sebagai service
+### 12.4 Jalankan tunnel sebagai service
 
 Pasang dan aktifkan service systemd:
 
@@ -485,34 +513,39 @@ Periksa layanan dan origin lokal:
 ```sh
 systemctl status mariadb nginx php8.3-fpm hosting-provisioner cloudflared
 curl -i -H 'Host: DOMAIN_ANDA' http://127.0.0.1:8000/up
+curl -i -H 'Host: db.DOMAIN_ANDA' http://127.0.0.1:8000/ | head -n 10
 curl -i -H 'Host: tidakada.DOMAIN_ANDA' http://127.0.0.1:8000/ | head -n 5
 ```
 
 Setelah DNS/Tunnel aktif, buka `https://DOMAIN_ANDA/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan dan uji:
-1. Pembuatan subdomain (PHP / Statis) dan ubah document root.
-2. Pembuatan database MariaDB, buka phpMyAdmin via **SSO** maupun **Login Manual** di `https://db.DOMAIN_ANDA`.
-3. Unggah/edit file di **File Manager** dan clone repo publik di menu **GitHub**.
+1. Pembuatan subdomain (**PHP**, **Node.js**, atau **Statis**), ubah document root/runtime, serta **Restart App** untuk Node.js.
+2. Pembuatan database MariaDB, buka phpMyAdmin via menu sidebar **phpMyAdmin** (SSO tab baru) maupun **Login Manual** di `https://db.DOMAIN_ANDA`.
+3. Buka **File Manager** (tab baru File Explorer): unggah file >1 MB, edit kode, Compress/Extract ZIP.
+4. Uji **GitHub** (generate/simpan SSH Key, clone repo HTTPS/SSH, pasang Webhook URL + Secret untuk auto-pull), **Cron Job**, dan **Web Terminal** (`composer`, `npm`, `php artisan`).
 
 ### Checklist penting saat memperbarui kode di VPS
-1. **Sinkronkan worker provisioning setiap kali `provisioner/worker.py` berubah:**
+1. **Sinkronkan worker & Node runner setiap kali file di `provisioner/` berubah:**
    ```sh
    install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+   install -o root -g root -m 0755 /root/app/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
    systemctl restart hosting-provisioner
    ```
-2. **Jalankan `php artisan` sebagai user `hosting-panel`**, bukan `root`, agar file di `storage/framework/cache` dan `storage/logs` tidak terkunci permission-nya:
+2. **Jalankan migrasi, build frontend, dan clear cache (gunakan user `hosting-panel` untuk `artisan`):**
    ```sh
+   cd /var/www/hosting-panel
+   sudo -u hosting-panel php artisan migrate --force
+   npm run build
+   setfacl -R -m u:www-data:rX /var/www/hosting-panel/public/build
    sudo -u hosting-panel php artisan optimize:clear
    ```
-   Jika telanjur menjalankan command sebagai `root`, pulihkan kepemilikan:
+   Jika telanjur menjalankan `php artisan` sebagai `root`, pulihkan kepemilikan:
    ```sh
-   chown -R hosting-panel:hosting-panel /root/app/storage /root/app/bootstrap/cache
+   chown -R hosting-panel:hosting-panel /var/www/hosting-panel/storage /var/www/hosting-panel/bootstrap/cache
    ```
 
-## 14. Fitur yang belum tersedia
+## 14. Catatan keamanan & fitur lanjutan
 
-- Runtime dan pengelolaan proses Node.js.
-- Terminal web (Web SSH).
-- Kuota disk per akun dan pembagian CPU/RAM per akun (CPU/RAM saat ini dibatasi bersama pada tingkat LXC/VPS).
+- Kuota disk per akun dan pembagian CPU/RAM per akun (saat ini Node.js dibatasi per systemd unit `MemoryMax=256M`/`CPUQuota=50%`, Web Terminal dibatasi `ulimit` + timeout 180 detik, sementara batas total tetap pada tingkat LXC/VPS).
 - Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
 
-Jangan membuka pendaftaran umum atau terminal web sebelum fitur isolasi dan pembatasan tersebut selesai ditinjau.
+Jangan membuka pendaftaran umum tanpa verifikasi admin pada satu LXC bersama.

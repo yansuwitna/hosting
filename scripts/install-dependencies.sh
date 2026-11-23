@@ -55,6 +55,7 @@ apt-get install -y \
     acl \
     cloudflared \
     composer \
+    git \
     mariadb-client \
     mariadb-server \
     nginx \

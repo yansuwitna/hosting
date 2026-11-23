@@ -8,18 +8,23 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
+import traceback
 
 SOCKET_PATH = os.environ.get("PROVISIONER_SOCKET", "/run/hosting-provisioner.sock")
 HOSTING_ROOT = os.environ.get("HOSTING_ROOT", "/srv/hosting")
 PUBLIC_ROOT = os.environ.get("HOSTING_PUBLIC_ROOT", "/home")
 HOSTING_ENV_FILE = os.environ.get("HOSTING_ENV_FILE", "/root/app/.env")
 ALLOWED_UID = int(os.environ.get("PROVISIONER_ALLOWED_UID", "-1"))
-MAX_REQUEST = 16_384
+MAX_REQUEST = 65_536
+SYSTEM_CONFIG_LOCK = threading.Lock()
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
 SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -543,14 +548,90 @@ def create_hosting_user(payload):
         raise
 
 
-def hosting_php_pool_paths(username):
-    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
-    fpm_socket = f"/run/php/php{PHP_FPM_VERSION}-fpm-{username}.sock"
+def hosting_php_pool_paths(username, php_version=None):
+    version = php_version or PHP_FPM_VERSION
+    pool_file = f"/etc/php/{version}/fpm/pool.d/hosting-{username}.conf"
+    fpm_socket = f"/run/php/php{version}-fpm-{username}.sock"
     return pool_file, fpm_socket
 
 
-def create_user_php_pool(username, account):
-    pool_file, fpm_socket = hosting_php_pool_paths(username)
+def installed_php_versions():
+    versions = {}
+    php_dir = "/etc/php"
+    if os.path.isdir(php_dir):
+        for entry in sorted(os.listdir(php_dir)):
+            if re.fullmatch(r"\d+\.\d+", entry):
+                binary = f"/usr/sbin/php-fpm{entry}"
+                if os.path.isfile(binary) and os.access(binary, os.X_OK):
+                    versions[entry] = binary
+    return versions
+
+
+def installed_node_versions():
+    candidates = ["/usr/bin/node", "/usr/local/bin/node"]
+    for base in ("/opt", "/usr/local"):
+        if os.path.isdir(base):
+            for entry in sorted(os.listdir(base)):
+                if entry.startswith("node-"):
+                    candidates.append(os.path.join(base, entry, "bin", "node"))
+    versions = {}
+    for binary in candidates:
+        if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            continue
+        try:
+            out = run([binary, "-v"])
+        except ProvisioningError:
+            continue
+        match = re.match(r"^v(\d+)\.\d+\.\d+", out.strip())
+        if match and match.group(1) not in versions:
+            versions[match.group(1)] = binary
+    return versions
+
+
+def resolve_runtime_version(runtime, requested):
+    if runtime == "static":
+        return None, None
+    if runtime == "php":
+        available = installed_php_versions()
+        if not available:
+            raise ProvisioningError("no PHP-FPM version is installed on this server")
+        if requested:
+            if requested not in available:
+                raise ProvisioningError(f"PHP version {requested} is not installed")
+            return requested, available[requested]
+        default_ver = PHP_FPM_VERSION if PHP_FPM_VERSION in available else sorted(available.keys())[-1]
+        return default_ver, available[default_ver]
+    if runtime == "node":
+        available = installed_node_versions()
+        if not available:
+            raise ProvisioningError("no Node.js runtime is installed on this server")
+        if requested:
+            if requested not in available:
+                raise ProvisioningError(f"Node.js version {requested} is not installed")
+            return requested, available[requested]
+        default_ver = sorted(available.keys(), key=int)[-1]
+        return default_ver, available[default_ver]
+    raise ProvisioningError("invalid runtime")
+
+
+def schedule_php_fpm_reload_version(php_version=None):
+    version = php_version or PHP_FPM_VERSION
+    unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
+    run([
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--collect",
+        f"--unit={unit_name}",
+        "--on-active=3s",
+        "/usr/bin/systemctl",
+        "reload",
+        f"php{version}-fpm",
+    ])
+
+
+def create_user_php_pool(username, account, php_version=None):
+    version = php_version or PHP_FPM_VERSION
+    pool_file, fpm_socket = hosting_php_pool_paths(username, version)
     if os.path.lexists(pool_file):
         if os.path.islink(pool_file) or not os.path.isfile(pool_file):
             raise ProvisioningError("PHP-FPM pool path is not a regular file")
@@ -586,6 +667,200 @@ php_admin_value[sys_temp_dir] = {home}/tmp
     return pool_file, fpm_socket, True
 
 
+def node_service_name(domain_id):
+    return f"hosting-node-{domain_id}.service"
+
+
+def node_service_path(domain_id):
+    return f"/etc/systemd/system/{node_service_name(domain_id)}"
+
+
+def allocate_node_port(preferred_port=None):
+    used_ports = set()
+    systemd_dir = "/etc/systemd/system"
+    if os.path.isdir(systemd_dir):
+        for entry in os.listdir(systemd_dir):
+            if entry.startswith("hosting-node-") and entry.endswith(".service"):
+                try:
+                    with open(os.path.join(systemd_dir, entry), encoding="utf-8") as unit_file:
+                        for line in unit_file:
+                            m = re.match(r"^Environment=PORT=(\d+)\s*$", line.strip())
+                            if m:
+                                used_ports.add(int(m.group(1)))
+                except OSError:
+                    pass
+
+    def port_available(candidate):
+        if candidate < 31000 or candidate > 39999 or candidate in used_ports:
+            return False
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", candidate))
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
+
+    if isinstance(preferred_port, int) and 31000 <= preferred_port <= 39999:
+        return preferred_port
+
+    for candidate in range(31000, 40000):
+        if port_available(candidate):
+            return candidate
+    raise ProvisioningError("no free local port available for Node.js application")
+
+
+def ensure_node_starter_file(username, account, document_root, domain):
+    if next(os.scandir(document_root), None) is not None:
+        return
+    starter_path = os.path.join(document_root, "server.js")
+    starter_content = f"""const http = require('http');
+
+const port = Number(process.env.PORT || 3000);
+const host = process.env.HOST || '127.0.0.1';
+
+const server = http.createServer((req, res) => {{
+  res.writeHead(200, {{ 'Content-Type': 'text/html; charset=utf-8' }});
+  res.end(`<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>{domain} — Node.js Aktif</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0}}.card{{max-width:480px;padding:2rem;border-radius:1rem;background:#1e293b;border:1px solid #334155;box-shadow:0 20px 50px rgba(0,0,0,.35)}}code{{background:#0f172a;padding:.2rem .45rem;border-radius:.4rem;color:#38bdf8}}</style></head>
+<body><div class="card"><h1>Node.js Siap Digunakan</h1><p>Domain <strong>{domain}</strong> berjalan dengan Node.js <code>${{process.version}}</code> pada port internal <code>${{port}}</code>.</p><p>Unggah aplikasi Anda atau ubah <code>server.js</code> / <code>package.json</code> melalui File Manager atau GitHub, lalu klik <strong>Restart App</strong>.</p></div></body></html>`);
+}});
+
+server.listen(port, host, () => {{
+  console.log(`Server listening on http://${{host}}:${{port}}`);
+}});
+"""
+    write_config(starter_path, starter_content)
+    web_gid = grp.getgrnam("www-data").gr_gid
+    os.chown(starter_path, account.pw_uid, web_gid)
+    os.chmod(starter_path, 0o660)
+
+
+def configure_node_service(username, account, domain_id, domain, document_root, node_binary, port):
+    runner = "/usr/local/libexec/hosting-node-runner.sh"
+    if not (os.path.isfile(runner) and os.access(runner, os.X_OK)):
+        raise ProvisioningError("Node.js runner script is not installed at /usr/local/libexec/hosting-node-runner.sh")
+    ensure_node_starter_file(username, account, document_root, domain)
+    unit_file = node_service_path(domain_id)
+    home = os_home_path(username)
+    node_bin_dir = os.path.dirname(node_binary)
+    unit = f"""[Unit]
+Description=Hosting Node.js App ({domain})
+After=network.target
+
+[Service]
+Type=simple
+User={username}
+Group={username}
+WorkingDirectory={document_root}
+Environment=HOME={home}
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT={port}
+Environment=NODE_BIN={node_binary}
+Environment=PATH={node_bin_dir}:/usr/local/bin:/usr/bin:/bin
+ExecStart={runner}
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+TasksMax=64
+CPUQuota=50%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+    write_config(unit_file, unit)
+    os.chmod(unit_file, 0o644)
+    run(["/usr/bin/systemctl", "daemon-reload"])
+    run(["/usr/bin/systemctl", "enable", "--now", node_service_name(domain_id)])
+    run(["/usr/bin/systemctl", "restart", node_service_name(domain_id)])
+
+
+def remove_node_service(domain_id):
+    unit_file = node_service_path(domain_id)
+    service = node_service_name(domain_id)
+    changed = False
+    if os.path.lexists(unit_file):
+        try:
+            run(["/usr/bin/systemctl", "disable", "--now", service])
+        except ProvisioningError:
+            pass
+        remove_managed_config(unit_file)
+        run(["/usr/bin/systemctl", "daemon-reload"])
+        changed = True
+    return changed
+
+
+def build_domain_vhost(username, domain, document_root, runtime, fpm_socket=None, node_port=None):
+    header = f"# hosting-user: {username}\n# hosting-root: {document_root}\n# hosting-runtime: {runtime}\n"
+    if runtime == "node":
+        return header + f"""server {{
+    listen 127.0.0.1:8000;
+    server_name {domain};
+    server_tokens off;
+
+    location / {{
+        proxy_pass http://127.0.0.1:{node_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }}
+}}
+"""
+    if runtime == "php":
+        php_location = f"""
+    location ~ \\.php$ {{
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY \"\";
+        fastcgi_pass unix:{fpm_socket};
+    }}
+"""
+        index = "index.php index.html"
+        route_fallback = "try_files $uri $uri/ /index.php?$query_string;"
+    else:
+        php_location = """
+    location ~* \\.php(?:$|/) {
+        return 404;
+    }
+"""
+        index = "index.html"
+        route_fallback = "try_files $uri $uri/ =404;"
+
+    return header + f"""server {{
+    listen 127.0.0.1:8000;
+    server_name {domain};
+    root {document_root};
+    index {index};
+    server_tokens off;
+    autoindex off;
+
+    location / {{
+        {route_fallback}
+    }}
+
+    location ~ /\\.(?!well-known).* {{
+        deny all;
+    }}
+
+    location ~* \\.(?:bak|conf|dist|env|ini|log|sh|sql|swp)$ {{
+        deny all;
+    }}
+{php_location}}}
+"""
+
+
 def validate_domain_payload(payload):
     username = validate_os_username(payload)
     domain_id = payload.get("domain_id")
@@ -604,13 +879,17 @@ def validate_domain_payload(payload):
             or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
         raise ProvisioningError("invalid document root")
     runtime = payload.get("runtime")
-    if runtime not in {"static", "php"}:
+    if runtime not in {"static", "php", "node"}:
         raise ProvisioningError("invalid runtime")
-    return username, domain_id, subdomain, root_domain.lower(), relative_root, runtime
+    requested_version = payload.get("runtime_version")
+    if requested_version is not None and (not isinstance(requested_version, str) or len(requested_version) > 24):
+        raise ProvisioningError("invalid runtime version")
+    runtime_version, runtime_binary = resolve_runtime_version(runtime, requested_version)
+    return username, domain_id, subdomain, root_domain.lower(), relative_root, runtime, runtime_version, runtime_binary
 
 
 def create_domain(payload):
-    username, domain_id, subdomain, root_domain, relative_root, runtime = validate_domain_payload(payload)
+    username, domain_id, subdomain, root_domain, relative_root, runtime, runtime_version, runtime_binary = validate_domain_payload(payload)
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
 
@@ -670,64 +949,29 @@ def create_domain(payload):
     pool_file = None
     fpm_socket = None
     pool_created = False
+    node_port = None
+    node_service_created = False
     config_created = False
     enabled_created = False
-    if runtime == "php":
-        pool_file, fpm_socket, pool_created = create_user_php_pool(username, account)
-
-    if runtime == "php":
-        php_location = f"""
-    location ~ \\.php$ {{
-        try_files $uri =404;
-        include fastcgi_params;
-        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-        fastcgi_param HTTP_PROXY \"\";
-        fastcgi_pass unix:{fpm_socket};
-    }}
-"""
-        index = "index.php index.html"
-        route_fallback = "try_files $uri $uri/ /index.php?$query_string;"
-    else:
-        php_location = """
-    location ~* \\.php(?:$|/) {
-        return 404;
-    }
-"""
-        index = "index.html"
-        route_fallback = "try_files $uri $uri/ =404;"
-
-    vhost = f"""server {{
-    listen 127.0.0.1:8000;
-    server_name {domain};
-    root {document_root};
-    index {index};
-    server_tokens off;
-    autoindex off;
-
-    location / {{
-        {route_fallback}
-    }}
-
-    location ~ /\\.(?!well-known).* {{
-        deny all;
-    }}
-
-    location ~* \\.(?:bak|conf|dist|env|ini|log|sh|sql|swp)$ {{
-        deny all;
-    }}
-{php_location}}}
-"""
 
     try:
+        if runtime == "php":
+            pool_file, fpm_socket, pool_created = create_user_php_pool(username, account, runtime_version)
+        elif runtime == "node":
+            node_port = allocate_node_port()
+            configure_node_service(username, account, domain_id, domain, document_root, runtime_binary, node_port)
+            node_service_created = True
+
+        vhost = build_domain_vhost(username, domain, document_root, runtime, fpm_socket=fpm_socket, node_port=node_port)
         write_config(nginx_available, vhost)
         config_created = True
         os.symlink(nginx_available, nginx_enabled)
         enabled_created = True
         if pool_created:
-            run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+            run([f"/usr/sbin/php-fpm{runtime_version}", "-t"])
         run(["/usr/sbin/nginx", "-t"])
         if pool_created:
-            schedule_php_fpm_reload()
+            schedule_php_fpm_reload_version(runtime_version)
         run(["/usr/bin/systemctl", "reload", "nginx"])
     except Exception:
         if enabled_created:
@@ -739,6 +983,11 @@ def create_domain(payload):
             try:
                 os.unlink(nginx_available)
             except FileNotFoundError:
+                pass
+        if node_service_created:
+            try:
+                remove_node_service(domain_id)
+            except Exception:
                 pass
         if pool_created and pool_file:
             try:
@@ -759,6 +1008,8 @@ def create_domain(payload):
         "domain": domain,
         "document_root": document_root,
         "runtime": runtime,
+        "runtime_version": runtime_version,
+        "node_port": node_port,
         "status": "active",
     }
 
@@ -770,10 +1021,27 @@ def delete_domain(payload):
         raise ProvisioningError("invalid domain id")
     domain = validate_hosting_domain(payload.get("domain")) if payload.get("domain") is not None else None
     changed = remove_managed_domain_config(username, domain_id, domain)
+    remove_node_service(domain_id)
     if changed:
         run(["/usr/sbin/nginx", "-t"])
         run(["/usr/bin/systemctl", "reload", "nginx"])
     return {"ok": True, "username": username, "domain_id": domain_id, "status": "disabled"}
+
+
+def restart_domain(payload):
+    username = validate_os_username(payload)
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    unit_file = node_service_path(domain_id)
+    if not os.path.isfile(unit_file) or os.path.islink(unit_file):
+        raise ProvisioningError("Node.js service for this domain does not exist")
+    with open(unit_file, encoding="utf-8") as f:
+        unit_content = f.read()
+    if f"User={username}\n" not in unit_content:
+        raise ProvisioningError("Node.js service does not belong to this hosting user")
+    run(["/usr/bin/systemctl", "restart", node_service_name(domain_id)])
+    return {"ok": True, "domain_id": domain_id, "status": "restarted"}
 
 
 def update_domain_root(payload):
@@ -786,6 +1054,11 @@ def update_domain_root(payload):
     if (not isinstance(relative_root, str) or len(relative_root) > 180
             or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
         raise ProvisioningError("invalid document root")
+    runtime = payload.get("runtime", "php")
+    if runtime not in {"php", "node", "static"}:
+        raise ProvisioningError("invalid runtime")
+    requested_version = payload.get("runtime_version")
+    runtime_version, runtime_binary = resolve_runtime_version(runtime, requested_version)
 
     try:
         account = pwd.getpwnam(username)
@@ -817,18 +1090,22 @@ def update_domain_root(payload):
         raise ProvisioningError("could not inspect domain configuration") from error
     server_names = [line.strip()[12:].rstrip(";").strip() for line in previous_config.splitlines() if line.strip().startswith("server_name ")]
     root_lines = [line.strip()[5:].rstrip(";").strip() for line in previous_config.splitlines() if line.strip().startswith("root ")]
+    user_markers = [line.strip().split(":", 1)[1].strip() for line in previous_config.splitlines() if line.strip().startswith("# hosting-user:")]
     public_prefix = public_html + "/"
-    if len(server_names) != 1 or server_names[0] != domain or len(root_lines) != 1 or not root_lines[0].startswith(public_prefix):
+    owns_by_root = len(root_lines) == 1 and root_lines[0].startswith(public_prefix)
+    owns_by_marker = len(user_markers) == 1 and user_markers[0] == username
+    if len(server_names) != 1 or server_names[0] != domain or not (owns_by_root or owns_by_marker):
         raise ProvisioningError("domain configuration does not belong to this user")
-    current_relative_root = root_lines[0][len(public_prefix):]
-    if (not current_relative_root or len(current_relative_root) > 180
-            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", current_relative_root)):
-        raise ProvisioningError("current domain folder is invalid")
 
     target_root = os.path.join(public_html, *relative_root.split("/"))
     created_directories = []
     current_path = public_html
     web_gid = grp.getgrnam("www-data").gr_gid
+    pool_file = None
+    fpm_socket = None
+    pool_created = False
+    node_port = None
+
     try:
         for segment in relative_root.split("/"):
             current_path = os.path.join(current_path, segment)
@@ -845,16 +1122,24 @@ def update_domain_root(payload):
         if created_directories:
             configure_file_manager_permissions(username, account)
 
-        new_config, replacements = re.subn(
-            r"(?m)^(\s*root\s+)[^;]+;\s*$",
-            lambda match: f"{match.group(1)}{target_root};",
-            previous_config,
-        )
-        if replacements != 1:
-            raise ProvisioningError("domain configuration must have exactly one document root")
+        if runtime == "php":
+            remove_node_service(domain_id)
+            pool_file, fpm_socket, pool_created = create_user_php_pool(username, account, runtime_version)
+        elif runtime == "node":
+            preferred = payload.get("node_port")
+            node_port = allocate_node_port(preferred if isinstance(preferred, int) else None)
+            configure_node_service(username, account, domain_id, domain, target_root, runtime_binary, node_port)
+        else:
+            remove_node_service(domain_id)
+
+        new_config = build_domain_vhost(username, domain, target_root, runtime, fpm_socket=fpm_socket, node_port=node_port)
         write_config(available, new_config)
         try:
+            if pool_created:
+                run([f"/usr/sbin/php-fpm{runtime_version}", "-t"])
             run(["/usr/sbin/nginx", "-t"])
+            if pool_created:
+                schedule_php_fpm_reload_version(runtime_version)
             run(["/usr/bin/systemctl", "reload", "nginx"])
         except Exception:
             write_config(available, previous_config)
@@ -872,7 +1157,16 @@ def update_domain_root(payload):
                 pass
         raise
 
-    return {"ok": True, "domain_id": domain_id, "domain": domain, "document_root": target_root, "status": "updated"}
+    return {
+        "ok": True,
+        "domain_id": domain_id,
+        "domain": domain,
+        "document_root": target_root,
+        "runtime": runtime,
+        "runtime_version": runtime_version,
+        "node_port": node_port,
+        "status": "updated",
+    }
 
 
 def validate_user_databases(username, databases):
@@ -999,19 +1293,191 @@ def change_hosting_database_password(payload):
     return {"ok": True, "database_username": database_username, "status": "password_changed"}
 
 
+def user_ssh_paths(username):
+    home = os_home_path(username)
+    ssh_dir = os.path.join(home, ".ssh")
+    private_key = os.path.join(ssh_dir, "id_ed25519")
+    public_key = os.path.join(ssh_dir, "id_ed25519.pub")
+    known_hosts = os.path.join(ssh_dir, "known_hosts")
+    return ssh_dir, private_key, public_key, known_hosts
+
+
+def ensure_user_ssh_dir(username):
+    account, _home, _pub, _target, _rel = resolve_user_public_dir(username, "")
+    ssh_dir, private_key, public_key, known_hosts = user_ssh_paths(username)
+    if os.path.islink(ssh_dir):
+        raise ProvisioningError("SSH directory cannot be a symbolic link")
+    if not os.path.isdir(ssh_dir):
+        os.mkdir(ssh_dir, 0o700)
+    os.chown(ssh_dir, account.pw_uid, account.pw_gid)
+    os.chmod(ssh_dir, 0o700)
+    return account, ssh_dir, private_key, public_key, known_hosts
+
+
+def ensure_github_known_hosts(account, known_hosts):
+    if os.path.islink(known_hosts):
+        raise ProvisioningError("known_hosts cannot be a symbolic link")
+    if os.path.isfile(known_hosts):
+        try:
+            with open(known_hosts, encoding="utf-8") as kh:
+                if "github.com" in kh.read():
+                    return
+        except OSError:
+            pass
+    try:
+        scanned = run(["/usr/bin/ssh-keyscan", "-t", "ed25519,rsa,ecdsa", "github.com"])
+        if scanned.strip():
+            write_config(known_hosts, scanned.strip() + "\n")
+            os.chown(known_hosts, account.pw_uid, account.pw_gid)
+            os.chmod(known_hosts, 0o644)
+    except ProvisioningError:
+        pass
+
+
+def ssh_key_fingerprint(public_key_path):
+    if not os.path.isfile(public_key_path) or os.path.islink(public_key_path):
+        return ""
+    try:
+        out = run(["/usr/bin/ssh-keygen", "-lf", public_key_path])
+        parts = out.split()
+        return parts[1] if len(parts) >= 2 else out
+    except ProvisioningError:
+        return ""
+
+
+def github_get_ssh_key(payload):
+    username = validate_os_username(payload)
+    _ssh_dir, private_key, public_key, _known_hosts = user_ssh_paths(username)
+    has_private = os.path.isfile(private_key) and not os.path.islink(private_key)
+    pub_content = ""
+    if os.path.isfile(public_key) and not os.path.islink(public_key):
+        try:
+            with open(public_key, encoding="utf-8") as pub_file:
+                pub_content = pub_file.read().strip()
+        except OSError:
+            pub_content = ""
+    return {
+        "ok": True,
+        "has_key": has_private,
+        "public_key": pub_content,
+        "fingerprint": ssh_key_fingerprint(public_key) if pub_content else "",
+    }
+
+
+def github_save_ssh_key(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    private_key_text = payload.get("private_key")
+    public_key_text = payload.get("public_key") or ""
+    if not isinstance(private_key_text, str) or len(private_key_text) > 16384 or "\x00" in private_key_text:
+        raise ProvisioningError("SSH private key tidak valid")
+    private_key_clean = private_key_text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+    if not (private_key_clean.startswith("-----BEGIN ") and "PRIVATE KEY-----" in private_key_clean):
+        raise ProvisioningError("Format SSH private key tidak dikenali (harus diawali -----BEGIN ... PRIVATE KEY-----)")
+
+    if not isinstance(public_key_text, str) or len(public_key_text) > 4096 or "\x00" in public_key_text:
+        raise ProvisioningError("SSH public key tidak valid")
+    public_key_clean = public_key_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if public_key_clean:
+        if "\n" in public_key_clean or not re.match(r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-ssh-\S+)\s+[A-Za-z0-9+/=]+", public_key_clean):
+            raise ProvisioningError("Format SSH public key tidak valid (contoh: ssh-ed25519 AAAA...)")
+
+    account, _ssh_dir, private_path, public_path, known_hosts = ensure_user_ssh_dir(username)
+    for path in (private_path, public_path):
+        if os.path.islink(path):
+            raise ProvisioningError("SSH key path cannot be a symbolic link")
+
+    temp_priv = private_path + ".validate"
+    write_config(temp_priv, private_key_clean)
+    os.chmod(temp_priv, 0o600)
+    try:
+        derived_pub = run(["/usr/bin/ssh-keygen", "-y", "-P", "", "-f", temp_priv]).strip()
+    except ProvisioningError as error:
+        try:
+            os.unlink(temp_priv)
+        except FileNotFoundError:
+            pass
+        raise ProvisioningError("Private key tidak valid atau masih memakai passphrase (gunakan key tanpa passphrase)") from error
+
+    final_pub = public_key_clean if public_key_clean else derived_pub
+    os.replace(temp_priv, private_path)
+    os.chown(private_path, account.pw_uid, account.pw_gid)
+    os.chmod(private_path, 0o600)
+
+    write_config(public_path, final_pub + "\n")
+    os.chown(public_path, account.pw_uid, account.pw_gid)
+    os.chmod(public_path, 0o644)
+
+    ensure_github_known_hosts(account, known_hosts)
+    return {
+        "ok": True,
+        "has_key": True,
+        "public_key": final_pub,
+        "fingerprint": ssh_key_fingerprint(public_path),
+    }
+
+
+def github_generate_ssh_key(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    account, _ssh_dir, private_path, public_path, known_hosts = ensure_user_ssh_dir(username)
+    for path in (private_path, public_path):
+        if os.path.islink(path):
+            raise ProvisioningError("SSH key path cannot be a symbolic link")
+        if os.path.exists(path):
+            os.unlink(path)
+
+    run(["/usr/bin/ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"{username}@{HOSTING_DOMAIN}", "-f", private_path])
+    os.chown(private_path, account.pw_uid, account.pw_gid)
+    os.chmod(private_path, 0o600)
+    os.chown(public_path, account.pw_uid, account.pw_gid)
+    os.chmod(public_path, 0o644)
+    ensure_github_known_hosts(account, known_hosts)
+
+    with open(public_path, encoding="utf-8") as pub_file:
+        pub_content = pub_file.read().strip()
+    return {
+        "ok": True,
+        "has_key": True,
+        "public_key": pub_content,
+        "fingerprint": ssh_key_fingerprint(public_path),
+    }
+
+
+def github_delete_ssh_key(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    _ssh_dir, private_path, public_path, _known_hosts = user_ssh_paths(username)
+    for path in (private_path, public_path):
+        remove_managed_config(path)
+    return {"ok": True, "has_key": False}
+
+
 def validate_github_repository_payload(payload):
     username = validate_os_username(payload)
     repository_url = payload.get("repository_url")
     if not isinstance(repository_url, str):
         raise ProvisioningError("GitHub repository URL is invalid")
-    match = re.fullmatch(
+    raw_url = repository_url.strip()
+    https_match = re.fullmatch(
         r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:\.git)?/?",
-        repository_url,
+        raw_url,
         re.IGNORECASE,
     )
-    if not match or match.group(2) in {".", ".."}:
-        raise ProvisioningError("only public GitHub HTTPS repositories are supported")
-    repository_url = f"https://github.com/{match.group(1)}/{match.group(2).removesuffix('.git')}.git"
+    ssh_match = re.fullmatch(
+        r"(?:git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:\.git)?",
+        raw_url,
+        re.IGNORECASE,
+    )
+    if https_match and https_match.group(2) not in {".", ".."}:
+        repository_url = f"https://github.com/{https_match.group(1)}/{https_match.group(2).removesuffix('.git')}.git"
+    elif ssh_match and ssh_match.group(2) not in {".", ".."}:
+        repository_url = f"git@github.com:{ssh_match.group(1)}/{ssh_match.group(2).removesuffix('.git')}.git"
+    else:
+        raise ProvisioningError("Gunakan URL GitHub HTTPS (https://github.com/owner/repo) atau SSH (git@github.com:owner/repo.git)")
 
     branch = payload.get("branch")
     if (not isinstance(branch, str) or len(branch) > 100
@@ -1027,23 +1493,56 @@ def validate_github_repository_payload(payload):
     return username, repository_url, branch, relative_root
 
 
-def run_as_hosting_user(username, args, timeout=300):
+def run_as_hosting_user(username, args, timeout=300, use_ssh=False):
     account = pwd.getpwnam(username)
-    environment = {
-        "HOME": account.pw_dir,
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "LANG": "C.UTF-8",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_NOSYSTEM": "1",
-    }
+    extra_env = []
+    if use_ssh:
+        _ssh_dir, private_path, _public_path, known_hosts = user_ssh_paths(username)
+        if not os.path.isfile(private_path) or os.path.islink(private_path):
+            raise ProvisioningError("SSH private key belum dikonfigurasi. Simpan atau generate SSH key di halaman GitHub terlebih dahulu.")
+        ensure_github_known_hosts(account, known_hosts)
+        ssh_cmd = (
+            f"ssh -i {shlex.quote(private_path)} "
+            "-o IdentitiesOnly=yes -o BatchMode=yes "
+            f"-o UserKnownHostsFile={shlex.quote(known_hosts)} "
+            "-o StrictHostKeyChecking=accept-new"
+        )
+        extra_env.extend(["-E", f"GIT_SSH_COMMAND={ssh_cmd}"])
+
+    unit_name = f"hosting-git-{username}-{secrets.token_hex(6)}"
+    cmd = [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--pipe",
+        "--wait",
+        "--collect",
+        f"--unit={unit_name}",
+        f"--uid={username}",
+        f"--gid={username}",
+        "-p", "MemoryMax=512M",
+        "-p", "TasksMax=96",
+        "-p", "NoNewPrivileges=true",
+        "-p", "PrivateTmp=true",
+        "-p", f"RuntimeMaxSec={timeout}",
+        "-E", f"HOME={account.pw_dir}",
+        "-E", f"USER={username}",
+        "-E", f"LOGNAME={username}",
+        "-E", "PATH=/usr/local/bin:/usr/bin:/bin",
+        "-E", "LANG=C.UTF-8",
+        "-E", "GIT_TERMINAL_PROMPT=0",
+        "-E", "GIT_CONFIG_NOSYSTEM=1",
+        *extra_env,
+        "--",
+        *args,
+    ]
     result = subprocess.run(
-        ["/usr/sbin/runuser", "-u", username, "--", *args],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
+        timeout=timeout + 15,
         check=False,
-        env=environment,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
     )
     if result.returncode != 0:
         detail = result.stderr.strip()
@@ -1088,22 +1587,23 @@ def github_repository_paths(username, relative_root):
 
 def apply_github_web_permissions(username, account, target):
     run(["/usr/bin/setfacl", "-R", "-m", "u:hosting-panel:rwX,u:www-data:rX", target])
-    run(["/usr/bin/find", target, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-X", "{}", "+"])
+    run(["/usr/bin/find", target, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-x", "{}", "+"])
 
 
 def github_clone(payload):
     username, repository_url, branch, relative_root = validate_github_repository_payload(payload)
+    use_ssh = repository_url.startswith("git@github.com:")
     account, _public_html, target = github_repository_paths(username, relative_root)
     target_preexisting = os.path.lexists(target)
     if target_preexisting:
         if (os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid
                 or next(os.scandir(target), None) is not None):
-            raise ProvisioningError("repository target must be a new or empty folder owned by this user")
+            raise ProvisioningError("Folder tujuan harus baru atau kosong dan dimiliki oleh akun Anda")
     try:
         run_as_hosting_user(username, [
             "/usr/bin/git", "-c", "core.symlinks=false", "clone", "--depth", "1",
             "--single-branch", "--branch", branch, repository_url, target,
-        ])
+        ], use_ssh=use_ssh)
         run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
         apply_github_web_permissions(username, account, target)
     except Exception:
@@ -1126,6 +1626,7 @@ def github_clone(payload):
 
 def github_pull(payload):
     username, repository_url, branch, relative_root = validate_github_repository_payload(payload)
+    use_ssh = repository_url.startswith("git@github.com:")
     account, _public_html, target = github_repository_paths(username, relative_root)
     if os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid:
         raise ProvisioningError("repository folder is missing or unsafe")
@@ -1138,7 +1639,7 @@ def github_pull(payload):
     run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
     run_as_hosting_user(username, [
         "/usr/bin/git", "-C", target, "-c", "core.symlinks=false", "pull", "--ff-only", "origin", branch,
-    ])
+    ], use_ssh=use_ssh)
     apply_github_web_permissions(username, account, target)
     return {"ok": True, "repository_url": repository_url, "branch": branch, "document_root": relative_root, "status": "pulled"}
 
@@ -1182,12 +1683,16 @@ def remove_managed_domain_config(username, domain_id, domain=None):
                 raise ProvisioningError("could not inspect managed domain configuration") from error
             root_prefix = public_html_path(username) + "/"
             root_lines = [line.strip()[5:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("root ")]
-            if len(root_lines) != 1 or not root_lines[0].startswith(root_prefix):
+            user_markers = [line.strip().split(":", 1)[1].strip() for line in contents.splitlines() if line.strip().startswith("# hosting-user:")]
+            owns_by_marker = len(user_markers) == 1 and user_markers[0] == username
+            owns_by_root = len(root_lines) == 1 and root_lines[0].startswith(root_prefix)
+            if not (owns_by_marker or owns_by_root):
                 raise ProvisioningError("domain configuration does not belong to this user")
-            relative_root = root_lines[0][len(root_prefix):]
-            if (len(relative_root) > 180
-                    or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
-                raise ProvisioningError("domain configuration has an invalid document root")
+            if owns_by_root:
+                relative_root = root_lines[0][len(root_prefix):]
+                if (len(relative_root) > 180
+                        or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+                    raise ProvisioningError("domain configuration has an invalid document root")
         changed = remove_managed_config(enabled, available) or changed
         changed = remove_managed_config(available) or changed
     return changed
@@ -1259,14 +1764,19 @@ def delete_hosting_user(payload):
     nginx_changed = remove_managed_config(nginx_available) or nginx_changed
     for domain_id, domain in domain_ids:
         nginx_changed = remove_managed_domain_config(username, domain_id, domain) or nginx_changed
-    pool_changed = remove_managed_config(pool_file)
+        remove_node_service(domain_id)
+    changed_php_versions = []
+    for php_ver in set(list(installed_php_versions().keys()) + [PHP_FPM_VERSION]):
+        ver_pool = f"/etc/php/{php_ver}/fpm/pool.d/hosting-{username}.conf"
+        if remove_managed_config(ver_pool):
+            changed_php_versions.append(php_ver)
 
     if nginx_changed:
         run(["/usr/sbin/nginx", "-t"])
         run(["/usr/bin/systemctl", "reload", "nginx"])
-    if pool_changed:
-        run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-        schedule_php_fpm_reload()
+    for php_ver in changed_php_versions:
+        run([f"/usr/sbin/php-fpm{php_ver}", "-t"])
+        schedule_php_fpm_reload_version(php_ver)
 
     for database_name, database_username in databases:
         database_sql(f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n")
@@ -1287,11 +1797,237 @@ def delete_hosting_user(payload):
                 run(["/usr/sbin/groupdel", username])
             except ProvisioningError:
                 pass
+    remove_managed_config(f"/etc/cron.d/hosting-{username}")
     for path in (os_home, hosting_home):
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
 
     return {"ok": True, "username": username, "status": "deleted"}
+
+
+def resolve_user_public_dir(username, relative_dir=""):
+    try:
+        account = pwd.getpwnam(username)
+        private_group = grp.getgrnam(username)
+    except KeyError as error:
+        raise ProvisioningError("hosting Linux account does not exist") from error
+    home = os_home_path(username)
+    public_html = public_html_path(username)
+    if (account.pw_dir != home or account.pw_shell != "/usr/sbin/nologin"
+            or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
+            or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
+        raise ProvisioningError("hosting public directory is missing or unsafe")
+
+    clean_rel = (relative_dir or "").strip().strip("/")
+    if not clean_rel:
+        return account, home, public_html, public_html, ""
+
+    if (len(clean_rel) > 240 or "\x00" in clean_rel
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", clean_rel)):
+        raise ProvisioningError("invalid working directory inside public_html")
+
+    current = public_html
+    for segment in clean_rel.split("/"):
+        current = os.path.join(current, segment)
+        if os.path.islink(current):
+            raise ProvisioningError("working directory cannot traverse symbolic links")
+        if not os.path.isdir(current):
+            raise ProvisioningError(f"directory does not exist: public_html/{clean_rel}")
+
+    real_pub = os.path.realpath(public_html)
+    real_target = os.path.realpath(current)
+    if real_target != real_pub and not real_target.startswith(real_pub + os.sep):
+        raise ProvisioningError("working directory escapes public_html")
+    return account, home, public_html, real_target, clean_rel
+
+
+def sync_cronjobs(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    account, home, public_html, _target, _rel = resolve_user_public_dir(username, "")
+    jobs = payload.get("jobs", [])
+    if not isinstance(jobs, list) or len(jobs) > 20:
+        raise ProvisioningError("invalid cron job list (max 20)")
+
+    cron_file = f"/etc/cron.d/hosting-{username}"
+    if not jobs:
+        with SYSTEM_CONFIG_LOCK:
+            remove_managed_config(cron_file)
+        return {"ok": True, "username": username, "active_jobs": 0}
+
+    logs_dir = os.path.join(home, "logs")
+    if not os.path.isdir(logs_dir):
+        os.mkdir(logs_dir, 0o700)
+        os.chown(logs_dir, account.pw_uid, account.pw_gid)
+
+    lines = [
+        f"# Managed by Hosting Panel for user {username}",
+        "SHELL=/bin/bash",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        f"HOME={home}",
+        f"COMPOSER_HOME={home}/.composer",
+        "COMPOSER_NO_INTERACTION=1",
+        f"NPM_CONFIG_CACHE={home}/.npm",
+        f"TMPDIR={home}/tmp",
+        "",
+    ]
+
+    for item in jobs:
+        if not isinstance(item, dict):
+            raise ProvisioningError("invalid cron job entry")
+        schedule = item.get("schedule")
+        if not isinstance(schedule, str) or len(schedule) > 64 or "\n" in schedule or "\r" in schedule or "\x00" in schedule:
+            raise ProvisioningError("invalid cron schedule")
+        fields = schedule.strip().split()
+        if len(fields) != 5 or any(not re.fullmatch(r"[0-9*,/-]+", f) for f in fields):
+            raise ProvisioningError("cron schedule must be a valid 5-field expression")
+        working_dir = item.get("working_dir") or ""
+        if not isinstance(working_dir, str):
+            raise ProvisioningError("invalid cron working directory")
+        _acc, _h, _pub, resolved_dir, _clean_rel = resolve_user_public_dir(username, working_dir)
+        command = item.get("command")
+        if (not isinstance(command, str) or not command.strip() or len(command) > 500
+                or "\n" in command or "\r" in command or "\x00" in command):
+            raise ProvisioningError("invalid cron command")
+        job_name = str(item.get("name", "job")).replace("\n", " ").replace("\r", " ")[:80]
+        wrapped = (
+            f"cd {shlex.quote(resolved_dir)} && "
+            f"/usr/bin/timeout --signal=TERM --kill-after=5 300 "
+            f"/bin/bash -c {shlex.quote(command.strip())} "
+            f">> {shlex.quote(os.path.join(logs_dir, 'cron.log'))} 2>&1"
+        )
+        lines.append(f"# {job_name}")
+        lines.append(f"{' '.join(fields)} {username} {wrapped}")
+
+    content = "\n".join(lines) + "\n"
+    with SYSTEM_CONFIG_LOCK:
+        write_config(cron_file, content)
+        os.chown(cron_file, 0, 0)
+        os.chmod(cron_file, 0o644)
+
+    return {"ok": True, "username": username, "active_jobs": len(jobs)}
+
+
+def terminal_exec(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    command = payload.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 1000 or "\x00" in command:
+        raise ProvisioningError("invalid terminal command")
+    timeout_sec = payload.get("timeout", 180)
+    if type(timeout_sec) is not int or timeout_sec < 5 or timeout_sec > 180:
+        timeout_sec = 180
+
+    cwd_input = payload.get("cwd") or ""
+    if not isinstance(cwd_input, str):
+        raise ProvisioningError("invalid working directory")
+    account, home, public_html, workdir, clean_rel = resolve_user_public_dir(username, cwd_input)
+    real_pub = os.path.realpath(public_html)
+
+    # Prepare writable cache dirs for composer & npm inside user's home
+    for cache_dir in (os.path.join(home, ".composer"), os.path.join(home, ".npm"), os.path.join(home, "tmp")):
+        if not os.path.lexists(cache_dir):
+            os.mkdir(cache_dir, 0o700)
+            os.chown(cache_dir, account.pw_uid, account.pw_gid)
+
+    marker = f"__HOSTPANEL_CWD_{secrets.token_hex(8)}__"
+    wrapper = (
+        "ulimit -u 96 2>/dev/null || true; "
+        "ulimit -f 262144 2>/dev/null || true; "
+        f"cd {shlex.quote(workdir)} || exit 1; "
+        f"eval {shlex.quote(command.strip())}; "
+        "__hp_rc=$?; "
+        f"printf '\\n{marker}%s\\n' \"$(pwd -P)\"; "
+        "exit $__hp_rc"
+    )
+    environment = {
+        "HOME": home,
+        "USER": username,
+        "LOGNAME": username,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "CI": "true",
+        "COMPOSER_HOME": os.path.join(home, ".composer"),
+        "COMPOSER_NO_INTERACTION": "1",
+        "COMPOSER_ALLOW_SUPERUSER": "0",
+        "NPM_CONFIG_CACHE": os.path.join(home, ".npm"),
+        "TMPDIR": os.path.join(home, "tmp"),
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    unit_name = f"hosting-term-{username}-{secrets.token_hex(6)}"
+    cmd = [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--pipe",
+        "--wait",
+        "--collect",
+        f"--unit={unit_name}",
+        f"--uid={username}",
+        f"--gid={username}",
+        f"--working-directory={workdir}",
+        "-p", "MemoryMax=768M",
+        "-p", "TasksMax=128",
+        "-p", "CPUQuota=80%",
+        "-p", "NoNewPrivileges=true",
+        "-p", "PrivateTmp=true",
+        "-p", f"RuntimeMaxSec={timeout_sec}",
+    ]
+    for key, value in environment.items():
+        cmd.extend(["-E", f"{key}={value}"])
+    cmd.extend(["--", "/bin/bash", "-c", wrapper])
+
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec + 15,
+            check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        raw_output = completed.stdout or ""
+        exit_code = int(completed.returncode)
+    except subprocess.TimeoutExpired:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "ok": True,
+            "output": f"Perintah dihentikan karena melebihi batas waktu {timeout_sec} detik.",
+            "exit_code": 124,
+            "cwd": clean_rel,
+            "duration_ms": duration_ms,
+        }
+
+    new_rel = clean_rel
+    if marker in raw_output:
+        before, after = raw_output.rsplit(marker, 1)
+        raw_output = before
+        reported_pwd = after.splitlines()[0].strip() if after else ""
+        if reported_pwd == real_pub:
+            new_rel = ""
+        elif reported_pwd.startswith(real_pub + os.sep):
+            new_rel = reported_pwd[len(real_pub) + 1:]
+        elif reported_pwd:
+            raw_output = raw_output.rstrip() + "\n[Info] Direktori kerja dibatasi tetap di dalam public_html."
+
+    max_output = 262_144
+    if len(raw_output) > max_output:
+        raw_output = raw_output[:max_output] + "\n... [output dipotong karena melebihi 256 KB]"
+
+    return {
+        "ok": True,
+        "output": raw_output,
+        "exit_code": exit_code,
+        "cwd": new_rel,
+        "duration_ms": duration_ms,
+    }
 
 
 def process_connection(conn):
@@ -1313,31 +2049,62 @@ def process_connection(conn):
 
     payload = json.loads(raw.decode("utf-8"))
     action = payload.get("action")
-    if action == "create_account":
-        result = create_account(payload)
-    elif action == "create_user":
-        result = create_hosting_user(payload)
-    elif action == "create_domain":
-        result = create_domain(payload)
-    elif action == "delete_domain":
-        result = delete_domain(payload)
-    elif action == "update_domain_root":
-        result = update_domain_root(payload)
-    elif action == "create_database":
-        result = create_hosting_database(payload)
-    elif action == "delete_database":
-        result = delete_hosting_database(payload)
-    elif action == "change_database_password":
-        result = change_hosting_database_password(payload)
+    if action == "terminal_exec":
+        result = terminal_exec(payload)
+    elif action == "sync_cronjobs":
+        result = sync_cronjobs(payload)
+    elif action == "github_get_ssh_key":
+        result = github_get_ssh_key(payload)
+    elif action == "github_save_ssh_key":
+        result = github_save_ssh_key(payload)
+    elif action == "github_generate_ssh_key":
+        result = github_generate_ssh_key(payload)
+    elif action == "github_delete_ssh_key":
+        result = github_delete_ssh_key(payload)
     elif action == "github_clone":
         result = github_clone(payload)
     elif action == "github_pull":
         result = github_pull(payload)
-    elif action == "delete_user":
-        result = delete_hosting_user(payload)
     else:
-        raise ProvisioningError("unsupported provisioning action")
+        with SYSTEM_CONFIG_LOCK:
+            if action == "create_account":
+                result = create_account(payload)
+            elif action == "create_user":
+                result = create_hosting_user(payload)
+            elif action == "create_domain":
+                result = create_domain(payload)
+            elif action == "delete_domain":
+                result = delete_domain(payload)
+            elif action == "update_domain_root":
+                result = update_domain_root(payload)
+            elif action == "restart_domain":
+                result = restart_domain(payload)
+            elif action == "create_database":
+                result = create_hosting_database(payload)
+            elif action == "delete_database":
+                result = delete_hosting_database(payload)
+            elif action == "change_database_password":
+                result = change_hosting_database_password(payload)
+            elif action == "delete_user":
+                result = delete_hosting_user(payload)
+            else:
+                raise ProvisioningError("unsupported provisioning action")
     conn.sendall(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
+
+
+def handle_client(conn):
+    with conn:
+        try:
+            conn.settimeout(15)
+            process_connection(conn)
+        except Exception as error:
+            if not isinstance(error, ProvisioningError):
+                traceback.print_exc(file=sys.stderr)
+            message = str(error) if isinstance(error, ProvisioningError) else "provisioning failed"
+            try:
+                conn.sendall(json.dumps({"ok": False, "error": message}).encode("utf-8") + b"\n")
+            except OSError:
+                pass
 
 
 def main():
@@ -1351,19 +2118,10 @@ def main():
     os.chmod(SOCKET_PATH, 0o660)
     group_name = os.environ.get("PROVISIONER_GROUP", "hosting-panel")
     os.chown(SOCKET_PATH, 0, grp.getgrnam(group_name).gr_gid)
-    server.listen(16)
+    server.listen(32)
     while True:
         conn, _ = server.accept()
-        with conn:
-            try:
-                conn.settimeout(5)
-                process_connection(conn)
-            except Exception as error:
-                message = str(error) if isinstance(error, ProvisioningError) else "provisioning failed"
-                try:
-                    conn.sendall(json.dumps({"ok": False, "error": message}).encode("utf-8") + b"\n")
-                except OSError:
-                    pass
+        threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
 
 
 if __name__ == "__main__":

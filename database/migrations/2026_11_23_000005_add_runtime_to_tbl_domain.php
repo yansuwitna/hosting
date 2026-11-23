@@ -9,8 +9,9 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('tbl_domain', function (Blueprint $table): void {
-            $table->enum('runtime', ['php', 'node'])->default('php')->after('document_root');
-            $table->unsignedSmallInteger('node_port')->nullable()->unique()->after('runtime');
+            $table->enum('runtime', ['php', 'node', 'static'])->default('php')->after('document_root');
+            $table->string('runtime_version', 24)->nullable()->after('runtime');
+            $table->unsignedSmallInteger('node_port')->nullable()->unique()->after('runtime_version');
         });
     }
 
@@ -18,7 +19,7 @@ return new class extends Migration
     {
         Schema::table('tbl_domain', function (Blueprint $table): void {
             $table->dropUnique(['node_port']);
-            $table->dropColumn(['runtime', 'node_port']);
+            $table->dropColumn(['runtime', 'runtime_version', 'node_port']);
         });
     }
 };

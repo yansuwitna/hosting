@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
-import { Activity, ChevronRight, Cloud, Database, FileText, GitBranch, Globe, LayoutDashboard, LogOut, Menu, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, ShieldCheck, Sun, Terminal, UserRound, Users, X } from '@lucide/vue';
+import { Activity, ChevronRight, Clock, Cloud, Database, FileText, GitBranch, Globe, LayoutDashboard, LogOut, Menu, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, ShieldCheck, Sun, Terminal, UserRound, Users, X } from '@lucide/vue';
 
 defineProps({ title: { type: String, required: true }, user: { type: Object, required: true } });
 const page = usePage();
@@ -14,8 +14,9 @@ const links = [
     { label: 'Domain & Subdomain', href: '/akun/domains', icon: Globe },
     { label: 'Database', href: '/akun/databases', icon: Database },
     { label: 'phpMyAdmin', href: '/akun/phpmyadmin/open', icon: Network, external: true },
-    { label: 'File Manager', href: '/akun/files', icon: FileText },
+    { label: 'File Manager', href: '/akun/files', icon: FileText, external: true },
     { label: 'GitHub', href: '/akun/github', icon: GitBranch },
+    { label: 'Cron Job', href: '/akun/cronjobs', icon: Clock },
     { label: 'Web Terminal', href: '/akun/terminal', icon: Terminal },
     { label: 'Profil Saya', href: '/akun/profile', icon: UserRound },
 ];

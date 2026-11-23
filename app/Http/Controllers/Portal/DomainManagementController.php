@@ -5,8 +5,8 @@ namespace App\Http\Controllers\Portal;
 use App\Http\Controllers\Controller;
 use App\Models\HostingActivity;
 use App\Models\HostingDomain;
-use App\Models\HostingSettings;
 use App\Services\HostingProvisioner;
+use App\Services\RuntimeCatalog;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -18,7 +18,7 @@ use Throwable;
 
 class DomainManagementController extends Controller
 {
-    public function index(Request $request): Response
+    public function index(Request $request, RuntimeCatalog $runtimes): Response
     {
         $user = $request->user('portal');
 
@@ -28,6 +28,7 @@ class DomainManagementController extends Controller
             'rootDomains' => config('hosting.root_domains', []),
             'domainQuota' => $user->hostingSettings?->domain_quota ?? 0,
             'publicHtmlRoot' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html',
+            'availableRuntimes' => $runtimes->available(),
         ]);
     }
 
@@ -49,14 +50,21 @@ class DomainManagementController extends Controller
         return response()->json(['available' => ! $taken]);
     }
 
-    public function store(Request $request, HostingProvisioner $provisioner): RedirectResponse
+    public function store(Request $request, HostingProvisioner $provisioner, RuntimeCatalog $runtimes): RedirectResponse
     {
         $data = $request->validate([
             'subdomain' => ['required', 'string', 'min:3', 'max:63', 'regex:/^(?!-)[a-z0-9-]+(?<!-)$/'],
             'root_domain' => ['required', 'string', Rule::in(config('hosting.root_domains', []))],
             'document_root' => ['nullable', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
-            'runtime' => ['required', Rule::in(['php', 'static'])],
+            'runtime' => ['required', Rule::in(['php', 'node', 'static'])],
+            'runtime_version' => ['nullable', 'string', 'max:24'],
         ]);
+
+        if (! $runtimes->isVersionAllowed($data['runtime'], $data['runtime_version'] ?? null)) {
+            return back()->withErrors(['runtime_version' => 'Versi runtime yang dipilih tidak tersedia di server ini.']);
+        }
+        $runtimeVersion = $runtimes->normalizeVersion($data['runtime'], $data['runtime_version'] ?? null);
+
         $user = $request->user('portal');
         $settings = $user->hostingSettings()->firstOrCreate(['username' => $user->username]);
 
@@ -75,15 +83,11 @@ class DomainManagementController extends Controller
 
         if ($existing) {
             $existing->delete();
-            $existing = null;
         }
 
-        $domainId = $existing?->id;
-        if ($domainId === null) {
-            do {
-                $domainId = random_int(1_000_000_000, 2_000_000_000);
-            } while (HostingDomain::query()->whereKey($domainId)->exists());
-        }
+        do {
+            $domainId = random_int(1_000_000_000, 2_000_000_000);
+        } while (HostingDomain::query()->whereKey($domainId)->exists());
 
         $provisioned = false;
         try {
@@ -95,28 +99,18 @@ class DomainManagementController extends Controller
                 'root_domain' => $data['root_domain'],
                 'document_root' => $relativeDocumentRoot,
                 'runtime' => $data['runtime'],
+                'runtime_version' => $runtimeVersion,
             ]);
             $provisioned = true;
 
-            $domain = DB::transaction(function () use ($existing, $domainId, $user, $data, $documentRoot, $provisionResult): HostingDomain {
-                if ($existing) {
-                    $existing->update([
-                        'document_root' => $documentRoot,
-                        'runtime' => $data['runtime'],
-                        'node_port' => $provisionResult['node_port'] ?? null,
-                        'status' => 'active',
-                        'ssl_status' => 'unavailable',
-                    ]);
-
-                    return $existing->refresh();
-                }
-
+            $domain = DB::transaction(function () use ($domainId, $user, $data, $documentRoot, $runtimeVersion, $provisionResult): HostingDomain {
                 $domain = new HostingDomain([
                     'username' => $user->username,
                     'subdomain' => $data['subdomain'],
                     'root_domain' => $data['root_domain'],
                     'document_root' => $documentRoot,
                     'runtime' => $data['runtime'],
+                    'runtime_version' => $provisionResult['runtime_version'] ?? $runtimeVersion,
                     'node_port' => $provisionResult['node_port'] ?? null,
                     'status' => 'active',
                     'ssl_status' => 'unavailable',
@@ -134,6 +128,7 @@ class DomainManagementController extends Controller
                         'username' => $user->username,
                         'domain_id' => $domainId,
                         'domain' => $data['subdomain'].'.'.$data['root_domain'],
+                        'runtime' => $data['runtime'],
                     ]);
                 } catch (Throwable $cleanupException) {
                     report($cleanupException);
@@ -145,12 +140,16 @@ class DomainManagementController extends Controller
         }
 
         try {
-            HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dibuat', 'deskripsi' => 'Subdomain '.$domain->subdomain.'.'.$domain->root_domain.' berhasil dibuat.']);
+            HostingActivity::query()->create([
+                'username' => $user->username,
+                'aktivitas' => 'domain_dibuat',
+                'deskripsi' => 'Subdomain '.$domain->subdomain.'.'.$domain->root_domain.' berhasil dibuat ('.$domain->runtime.($domain->runtime_version ? ' '.$domain->runtime_version : '').').',
+            ]);
         } catch (Throwable $exception) {
             report($exception);
         }
 
-        return redirect()->route('portal.domains')->with('status', 'Subdomain berhasil dibuat. SSL dan DNS dikelola sesuai dukungan infrastruktur.');
+        return redirect()->route('portal.domains')->with('status', 'Subdomain berhasil dibuat dengan runtime '.strtoupper($domain->runtime).($domain->runtime_version ? ' '.$domain->runtime_version : '').'.');
     }
 
     public function destroy(Request $request, int $domain, HostingProvisioner $provisioner): RedirectResponse
@@ -175,17 +174,26 @@ class DomainManagementController extends Controller
         } catch (Throwable $exception) {
             report($exception);
 
-            return back()->withErrors(['domain' => 'Domain belum dapat dinonaktifkan karena worker provisioning tidak tersedia.']);
+            return back()->withErrors(['domain' => 'Domain belum dapat dinonaktifkan: '.$exception->getMessage()]);
         }
     }
 
-    public function update(Request $request, int $domain, HostingProvisioner $provisioner): RedirectResponse
+    public function update(Request $request, int $domain, HostingProvisioner $provisioner, RuntimeCatalog $runtimes): RedirectResponse
     {
         $data = $request->validate([
             'document_root' => ['required', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
+            'runtime' => ['nullable', Rule::in(['php', 'node', 'static'])],
+            'runtime_version' => ['nullable', 'string', 'max:24'],
         ]);
+
         $user = $request->user('portal');
         $resource = HostingDomain::query()->where('username', $user->username)->findOrFail($domain);
+        $targetRuntime = $data['runtime'] ?? $resource->runtime ?? 'php';
+        if (! $runtimes->isVersionAllowed($targetRuntime, $data['runtime_version'] ?? null)) {
+            return back()->withErrors(['runtime_version' => 'Versi runtime yang dipilih tidak tersedia di server ini.']);
+        }
+        $targetVersion = $runtimes->normalizeVersion($targetRuntime, $data['runtime_version'] ?? null);
+
         $domainName = $resource->subdomain.'.'.$resource->root_domain;
         $publicHtmlRoot = rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html';
         $oldPrefix = $publicHtmlRoot.'/';
@@ -196,16 +204,24 @@ class DomainManagementController extends Controller
         $newDocumentRoot = $oldPrefix.$data['document_root'];
 
         try {
-            $provisioner->request([
+            $result = $provisioner->request([
                 'action' => 'update_domain_root',
                 'username' => $user->username,
                 'domain_id' => $resource->id,
                 'domain' => $domainName,
                 'document_root' => $data['document_root'],
+                'runtime' => $targetRuntime,
+                'runtime_version' => $targetVersion,
+                'node_port' => $resource->node_port,
             ]);
 
             try {
-                DB::transaction(fn () => $resource->update(['document_root' => $newDocumentRoot]));
+                DB::transaction(fn () => $resource->update([
+                    'document_root' => $newDocumentRoot,
+                    'runtime' => $targetRuntime,
+                    'runtime_version' => $result['runtime_version'] ?? $targetVersion,
+                    'node_port' => $result['node_port'] ?? null,
+                ]));
             } catch (Throwable $exception) {
                 try {
                     $provisioner->request([
@@ -214,6 +230,9 @@ class DomainManagementController extends Controller
                         'domain_id' => $resource->id,
                         'domain' => $domainName,
                         'document_root' => $oldRelativeRoot,
+                        'runtime' => $resource->runtime ?? 'php',
+                        'runtime_version' => $resource->runtime_version,
+                        'node_port' => $resource->node_port,
                     ]);
                 } catch (Throwable $rollbackException) {
                     report($rollbackException);
@@ -224,14 +243,38 @@ class DomainManagementController extends Controller
             HostingActivity::query()->create([
                 'username' => $user->username,
                 'aktivitas' => 'domain_diperbarui',
-                'deskripsi' => 'Folder document root '.$domainName.' diubah.',
+                'deskripsi' => 'Konfigurasi '.$domainName.' diperbarui ('.$targetRuntime.($targetVersion ? ' '.$targetVersion : '').').',
             ]);
 
-            return back()->with('status', 'Folder website dan konfigurasi Nginx berhasil diperbarui.');
+            return back()->with('status', 'Folder website, runtime, dan konfigurasi server berhasil diperbarui.');
         } catch (Throwable $exception) {
             report($exception);
 
-            return back()->withErrors(['document_root' => 'Folder website gagal diperbarui: '.$exception->getMessage()]);
+            return back()->withErrors(['document_root' => 'Konfigurasi domain gagal diperbarui: '.$exception->getMessage()]);
+        }
+    }
+
+    public function restart(Request $request, int $domain, HostingProvisioner $provisioner): RedirectResponse
+    {
+        $user = $request->user('portal');
+        $resource = HostingDomain::query()->where('username', $user->username)->findOrFail($domain);
+        if ($resource->runtime !== 'node') {
+            return back()->withErrors(['domain' => 'Restart aplikasi hanya berlaku untuk website dengan runtime Node.js.']);
+        }
+
+        try {
+            $provisioner->request([
+                'action' => 'restart_domain',
+                'username' => $user->username,
+                'domain_id' => $resource->id,
+                'domain' => $resource->subdomain.'.'.$resource->root_domain,
+            ]);
+
+            return back()->with('status', 'Service Node.js untuk '.$resource->subdomain.'.'.$resource->root_domain.' berhasil di-restart.');
+        } catch (Throwable $exception) {
+            report($exception);
+
+            return back()->withErrors(['domain' => 'Restart Node.js gagal: '.$exception->getMessage()]);
         }
     }
 }

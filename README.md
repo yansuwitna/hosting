@@ -35,7 +35,7 @@ npm run dev
 Di terminal lain jalankan `php artisan serve`. Buat admin pertama dengan:
 
 ```sh
-php artisan hosting:create-admin admin@example.com "Administrator"
+php artisan hosting:create-admin admin "Administrator" admin@example.com
 ```
 
 Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi melalui argumen shell.
@@ -44,11 +44,12 @@ Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi
 
 - Autentikasi admin (`/admin`) & portal pengguna (`/akun`), pembatasan login, dashboard, profil, dan penggantian kata sandi.
 - Manajemen pengguna oleh admin lengkap dengan provisioning user Linux terisolasi (`/home/<user>/public_html`), ACL File Manager, dan akun MariaDB.
-- Manajemen domain/subdomain (runtime **PHP-FPM terisolasi** & **Statis**), cek ketersediaan, serta ubah folder document root.
-- Manajemen database MariaDB (buat/hapus database, ganti password) dan **phpMyAdmin Dual-Login** (bisa **Login Manual** dengan username/password di `db.<domain>` maupun **Panel SSO** via sesi terpisah `Server 2`).
-- **File Manager** terisolasi (browse, edit teks hingga 1 MB, unggah file streaming hingga 20 MB, unduh, rename, copy/move, hapus, dengan proteksi path traversal & symlink).
-- **Integrasi GitHub** untuk clone dan `git pull --ff-only` repository publik ke folder website menggunakan `runuser` dengan `core.symlinks=false`.
-- Runtime Node.js dan terminal web belum diaktifkan.
+- Manajemen domain/subdomain dengan pilihan runtime **PHP** (PHP-FPM terisolasi per versi), **Node.js** (systemd service terisolasi + reverse proxy Nginx/WebSocket + tombol Restart App), dan **Statis**, cek ketersediaan, serta ubah folder/runtime.
+- Manajemen database MariaDB (buat/hapus database, ganti password) dan **phpMyAdmin Dual-Login** (bisa **Login Manual** dengan username/password di `db.<domain>` maupun **Panel SSO** via menu sidebar tab baru; pembuatan/penghapusan database di phpMyAdmin dinonaktifkan agar kuota panel sinkron).
+- **File Explorer** terpisah (terbuka di tab baru dengan tampilan full-screen 3-pane: pohon folder, mode List/Grid, drag & drop multi-upload hingga 20 MB, editor kode `Ctrl+S`, preview gambar, Compress/Extract ZIP aman dari Zip Slip, bulk delete, copy/move/rename, dengan proteksi path traversal & symlink).
+- **Integrasi GitHub + SSH Key + Webhook Auto-Pull** (`/akun/github`): dukungan **Public & Private Key SSH** (input manual atau generate Ed25519 otomatis) untuk clone/pull repo publik (HTTPS) maupun privat (SSH), serta **Webhook URL + Secret (HMAC-SHA256)** per repository agar setiap `git push` langsung melakukan `git pull` otomatis.
+- **Cron Job Scheduler** (`/akun/cronjobs`): buat, edit, aktif/nonaktifkan, uji jalan langsung, dan hapus cron job per akun (disinkronkan otomatis ke `/etc/cron.d/hosting-<user>`).
+- **Web Terminal Terisolasi** (`/akun/terminal`): jalankan `composer install/update`, `npm install`, `npm run build`, `php artisan migrate`, `git`, dan perintah CLI lainnya sebagai user Linux masing-masing (dibatasi di dalam `public_html`, `ulimit`, dan timeout 180 detik).
 - Jangan memberi proses web Laravel akses root. Worker (`provisioner/worker.py`) hanya menerima operasi tervalidasi melalui Unix socket dengan pemeriksaan `SO_PEERCRED`.
 
 Untuk langkah deployment lengkap di VPS/LXC baru (termasuk Nginx & phpMyAdmin Dual-Login), ikuti [panduan-instalasi.md](panduan-instalasi.md).
