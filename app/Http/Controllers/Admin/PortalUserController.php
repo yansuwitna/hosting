@@ -67,6 +67,7 @@ class PortalUserController extends Controller
         return Inertia::render('Admin/Users/Show', [
             'admin' => $request->user('admin')->only('username', 'nama', 'email'),
             'user' => $user->only('username', 'nama', 'email', 'status', 'created_at'),
+            'databaseAccount' => HostingDatabaseAccount::query()->where('username', $user->username)->value('database_username'),
             'settings' => $settings?->only('disk_quota', 'disk_used', 'database_quota', 'domain_quota', 'status'),
             'fileCount' => $files->countFiles($user->username),
             'domains' => HostingDomain::query()->where('username', $user->username)->latest()->get(['id', 'subdomain', 'root_domain', 'document_root', 'status', 'ssl_status', 'created_at']),

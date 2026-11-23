@@ -408,14 +408,43 @@ def validate_os_username(payload):
     return username
 
 
+def validate_database_account(username, database_username, password):
+    expected_username = "h" + hashlib.sha256(username.encode()).hexdigest()[:10]
+    if not isinstance(database_username, str) or database_username != expected_username:
+        raise ProvisioningError("database login does not belong to this hosting user")
+    if (not isinstance(password, str) or len(password) < 12 or len(password) > 256
+            or "\x00" in password):
+        raise ProvisioningError("database login password is invalid")
+    return database_username, password
+
+
+def create_database_login(username, database_username, password):
+    database_username, password = validate_database_account(username, database_username, password)
+    quoted_user = sql_string(database_username)
+    exists = database_sql(
+        "SELECT COUNT(*) FROM mysql.user WHERE User=" + quoted_user + " AND Host='localhost';\n"
+    )
+    created = False
+    try:
+        if exists == "0":
+            database_sql(f"CREATE USER {quoted_user}@'localhost' IDENTIFIED BY {sql_string(password)};\n")
+            created = True
+        else:
+            database_sql(f"ALTER USER {quoted_user}@'localhost' IDENTIFIED BY {sql_string(password)};\n")
+    except Exception:
+        if created:
+            try:
+                database_sql(f"DROP USER IF EXISTS {quoted_user}@'localhost';\n")
+            except Exception:
+                pass
+        raise
+
+
 def create_hosting_user(payload):
     username = validate_os_username(payload)
-    database_payload = {
-        "username": username,
-        "database_name": payload.get("database_name"),
-        "database_username": payload.get("database_username"),
-        "database_password": payload.get("database_password"),
-    }
+    database_username, database_password = validate_database_account(
+        username, payload.get("database_username"), payload.get("database_password")
+    )
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
     os_home = os_home_path(username)
@@ -454,8 +483,8 @@ def create_hosting_user(payload):
             os.mkdir(public_html_path(username), 0o2750)
             os.chown(public_html_path(username), existing_account.pw_uid, grp.getgrnam("www-data").gr_gid)
         configure_file_manager_permissions(username, existing_account)
-        database_result = create_hosting_database(database_payload)
-        return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "database_name": database_result["database_name"], "database_username": database_result["database_username"], "status": "already-created"}
+        create_database_login(username, database_username, database_password)
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "database_username": database_username, "status": "already-created"}
 
     os.makedirs(HOSTING_ROOT, mode=0o711, exist_ok=True)
     if os.path.islink(HOSTING_ROOT):
@@ -485,8 +514,8 @@ def create_hosting_user(payload):
             os.chown(path, account.pw_uid, web_gid if folder == "public_html" else account.pw_gid)
             os.chmod(path, mode)
         configure_file_manager_permissions(username, account)
-        database_result = create_hosting_database(database_payload)
-        return {"ok": True, "username": username, "home": os_home, "hosting_root": home, "database_name": database_result["database_name"], "database_username": database_result["database_username"], "status": "created"}
+        create_database_login(username, database_username, database_password)
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": home, "database_username": database_username, "status": "created"}
     except Exception:
         if user_created:
             try:
@@ -781,18 +810,29 @@ def create_hosting_database(payload):
     password = payload.get("database_password")
     if not isinstance(password, str) or len(password) < 12 or len(password) > 256 or "\x00" in password:
         raise ProvisioningError("database password is invalid")
+    phpmyadmin_username = payload.get("phpmyadmin_username")
+    if phpmyadmin_username is not None:
+        expected_phpmyadmin_user = "h" + hashlib.sha256(payload["username"].encode()).hexdigest()[:10]
+        if phpmyadmin_username != expected_phpmyadmin_user:
+            raise ProvisioningError("phpMyAdmin account does not belong to this hosting user")
     quoted_name = f"`{database_name}`"
     quoted_user = sql_string(database_username)
     database_created = False
     user_created = False
+    phpmyadmin_granted = False
     try:
         database_sql(f"CREATE DATABASE {quoted_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n")
         database_created = True
         database_sql(f"CREATE USER {quoted_user}@'localhost' IDENTIFIED BY {sql_string(password)};\n")
         user_created = True
         database_sql(f"GRANT ALL PRIVILEGES ON {quoted_name}.* TO {quoted_user}@'localhost';\nFLUSH PRIVILEGES;\n")
+        if phpmyadmin_username:
+            database_sql(f"GRANT ALL PRIVILEGES ON {quoted_name}.* TO {sql_string(phpmyadmin_username)}@'localhost';\nFLUSH PRIVILEGES;\n")
+            phpmyadmin_granted = True
     except Exception:
         try:
+            if phpmyadmin_granted:
+                database_sql(f"REVOKE ALL PRIVILEGES ON {quoted_name}.* FROM {sql_string(phpmyadmin_username)}@'localhost';\n")
             if user_created:
                 database_sql(f"DROP USER IF EXISTS {quoted_user}@'localhost';\n")
             if database_created:
@@ -804,7 +844,21 @@ def create_hosting_database(payload):
 
 
 def delete_hosting_database(payload):
+    username = validate_os_username(payload)
     database_name, database_username = validate_database_payload(payload)
+    phpmyadmin_username = payload.get("phpmyadmin_username")
+    expected_phpmyadmin_user = "h" + hashlib.sha256(username.encode()).hexdigest()[:10]
+    if phpmyadmin_username is not None and phpmyadmin_username != expected_phpmyadmin_user:
+        raise ProvisioningError("phpMyAdmin account does not belong to this hosting user")
+    if phpmyadmin_username:
+        grant_exists = database_sql(
+            "SELECT COUNT(*) FROM mysql.db WHERE User=" + sql_string(phpmyadmin_username)
+            + " AND Db=" + sql_string(database_name) + ";\n"
+        )
+        if grant_exists.isdigit() and int(grant_exists) > 0:
+            database_sql(
+                f"REVOKE ALL PRIVILEGES ON `{database_name}`.* FROM {sql_string(phpmyadmin_username)}@'localhost';\n"
+            )
     database_sql(
         f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n"
         f"DROP DATABASE IF EXISTS `{database_name}`;\n"
@@ -876,6 +930,10 @@ def delete_hosting_user(payload):
     username = validate_os_username(payload)
     databases = validate_user_databases(username, payload.get("databases", []))
     domain_ids = validate_domain_ids(payload.get("domains", []))
+    database_account = payload.get("database_account")
+    expected_database_account = "h" + hashlib.sha256(username.encode()).hexdigest()[:10]
+    if database_account is not None and database_account != expected_database_account:
+        raise ProvisioningError("database login does not belong to this hosting user")
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
 
@@ -927,6 +985,8 @@ def delete_hosting_user(payload):
     for database_name, database_username in databases:
         database_sql(f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n")
         database_sql(f"DROP DATABASE IF EXISTS `{database_name}`;\n")
+    if database_account:
+        database_sql(f"DROP USER IF EXISTS {sql_string(database_account)}@'localhost';\n")
 
     if account is not None:
         run(["/usr/sbin/userdel", username])

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\HostingDatabase;
+use App\Models\HostingDatabaseAccount;
 use App\Models\PortalUser;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,8 +23,11 @@ class PhpMyAdminSsoController extends Controller
             }
 
             $user = PortalUser::query()->whereKey($token->username)->where('status', 'aktif')->first();
-            $database = HostingDatabase::query()->where('username', $token->username)->find($token->database_id);
-            if (! $user || ! $database) {
+            $account = HostingDatabaseAccount::query()->where('username', $token->username)->first();
+            $database = $token->database_id
+                ? HostingDatabase::query()->where('username', $token->username)->find($token->database_id)
+                : null;
+            if (! $user || (! $account && ! $database)) {
                 return null;
             }
 
@@ -33,8 +37,8 @@ class PhpMyAdminSsoController extends Controller
             ]);
 
             return [
-                'username' => $database->database_username,
-                'password' => $database->database_password,
+                'username' => $account?->database_username ?? $database->database_username,
+                'password' => $account?->database_password ?? $database->database_password,
                 'host' => 'localhost',
             ];
         });

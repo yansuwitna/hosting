@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Portal;
 
 use App\Http\Controllers\Controller;
 use App\Models\HostingDatabase;
+use App\Models\HostingDatabaseAccount;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -15,13 +16,14 @@ class HostingToolsController extends Controller
     {
         $user = $request->user('portal');
         $firstDatabase = HostingDatabase::query()->where('username', $user->username)->oldest('id')->first();
+        $databaseAccount = HostingDatabaseAccount::query()->where('username', $user->username)->first();
 
         return Inertia::render('Portal/PhpMyAdmin', [
             'user' => $user->only('username', 'nama', 'email', 'status'),
             'databases' => HostingDatabase::query()->where('username', $user->username)->get(['id', 'database_name', 'database_username', 'created_at']),
             'url' => config('hosting.phpmyadmin_url'),
-            'ssoUrl' => $firstDatabase ? route('portal.phpmyadmin.sso', $firstDatabase->id) : null,
-            'ssoReady' => true,
+            'ssoUrl' => ($databaseAccount || $firstDatabase) ? route('portal.phpmyadmin.open') : null,
+            'ssoReady' => (bool) ($databaseAccount || $firstDatabase),
         ]);
     }
 
@@ -36,15 +38,20 @@ class HostingToolsController extends Controller
     {
         $user = $request->user('portal');
         $record = HostingDatabase::query()->where('username', $user->username)->oldest('id')->first();
-        if (! $record) {
+        $databaseAccount = HostingDatabaseAccount::query()->where('username', $user->username)->exists();
+        if (! $record && ! $databaseAccount) {
             return redirect()->route('portal.phpmyadmin')->with('status', 'Buat database terlebih dahulu sebelum membuka phpMyAdmin.');
         }
 
         return $this->redirectToPhpMyAdmin($user->username, $record);
     }
 
-    private function redirectToPhpMyAdmin(string $username, HostingDatabase $record): \Illuminate\Http\RedirectResponse
+    private function redirectToPhpMyAdmin(string $username, ?HostingDatabase $record): \Illuminate\Http\RedirectResponse
     {
+        $hasAccount = HostingDatabaseAccount::query()->where('username', $username)->exists();
+        if (! $hasAccount && ! $record) {
+            return redirect()->route('portal.phpmyadmin')->with('status', 'Akun database belum tersedia.');
+        }
         $token = bin2hex(random_bytes(32));
         DB::table('tbl_phpmyadmin_sso_tokens')
             ->where(function ($query): void {
@@ -56,7 +63,7 @@ class HostingToolsController extends Controller
         DB::table('tbl_phpmyadmin_sso_tokens')->insert([
             'token_hash' => hash('sha256', $token),
             'username' => $username,
-            'database_id' => $record->id,
+            'database_id' => $record?->id,
             'expires_at' => now()->addSeconds(60),
             'created_at' => now(),
             'updated_at' => now(),

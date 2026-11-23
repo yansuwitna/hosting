@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Portal;
 use App\Http\Controllers\Controller;
 use App\Models\HostingActivity;
 use App\Models\HostingDatabase;
+use App\Models\HostingDatabaseAccount;
 use App\Services\HostingProvisioner;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -66,6 +67,7 @@ class DatabaseManagementController extends Controller
                 'database_name' => $record->database_name,
                 'database_username' => $record->database_username,
                 'database_password' => $data['password'],
+                'phpmyadmin_username' => HostingDatabaseAccount::query()->where('username', $user->username)->value('database_username'),
             ]);
             HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'database_dibuat', 'deskripsi' => 'Database '.$record->database_name.' berhasil dibuat.']);
 
@@ -87,7 +89,13 @@ class DatabaseManagementController extends Controller
         }
 
         try {
-            $provisioner->request(['action' => 'delete_database', 'username' => $user->username, 'database_name' => $record->database_name, 'database_username' => $record->database_username]);
+            $provisioner->request([
+                'action' => 'delete_database',
+                'username' => $user->username,
+                'database_name' => $record->database_name,
+                'database_username' => $record->database_username,
+                'phpmyadmin_username' => HostingDatabaseAccount::query()->where('username', $user->username)->value('database_username'),
+            ]);
             $record->delete();
             HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'database_dihapus', 'deskripsi' => 'Database '.$record->database_name.' dihapus.']);
 
