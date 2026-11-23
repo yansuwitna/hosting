@@ -71,46 +71,70 @@ class DomainManagementController extends Controller
             return back()->withErrors(['subdomain' => 'Subdomain tersebut sudah digunakan.']);
         }
 
-        $domain = DB::transaction(function () use ($existing, $user, $data, $documentRoot): HostingDomain {
-            if ($existing) {
-                $existing->update([
-                    'document_root' => $documentRoot,
-                    'status' => 'pending',
-                    'ssl_status' => 'unavailable',
-                ]);
-                return $existing->refresh();
-            }
+        $domainId = $existing?->id;
+        if ($domainId === null) {
+            do {
+                $domainId = random_int(1_000_000_000, 2_000_000_000);
+            } while (HostingDomain::query()->whereKey($domainId)->exists());
+        }
 
-            return HostingDomain::query()->create([
-                'username' => $user->username,
-                'subdomain' => $data['subdomain'],
-                'root_domain' => $data['root_domain'],
-                'document_root' => $documentRoot,
-                'status' => 'pending',
-                'ssl_status' => 'unavailable',
-            ]);
-        });
-
+        $provisioned = false;
         try {
             $provisioner->request([
                 'action' => 'create_domain',
                 'username' => $user->username,
-                'domain_id' => $domain->id,
-                'subdomain' => $domain->subdomain,
-                'root_domain' => $domain->root_domain,
+                'domain_id' => $domainId,
+                'subdomain' => $data['subdomain'],
+                'root_domain' => $data['root_domain'],
                 'document_root' => $relativeDocumentRoot,
                 'runtime' => 'php',
             ]);
-            $domain->update(['status' => 'active']);
-            HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dibuat', 'deskripsi' => 'Subdomain '.$domain->subdomain.'.'.$domain->root_domain.' berhasil dibuat.']);
+            $provisioned = true;
 
-            return redirect()->route('portal.domains')->with('status', 'Subdomain berhasil dibuat. SSL dan DNS dikelola sesuai dukungan infrastruktur.');
+            $domain = DB::transaction(function () use ($existing, $domainId, $user, $data, $documentRoot): HostingDomain {
+                if ($existing) {
+                    $existing->update([
+                        'document_root' => $documentRoot,
+                        'status' => 'active',
+                        'ssl_status' => 'unavailable',
+                    ]);
+
+                    return $existing->refresh();
+                }
+
+                $domain = new HostingDomain([
+                    'username' => $user->username,
+                    'subdomain' => $data['subdomain'],
+                    'root_domain' => $data['root_domain'],
+                    'document_root' => $documentRoot,
+                    'status' => 'active',
+                    'ssl_status' => 'unavailable',
+                ]);
+                $domain->id = $domainId;
+                $domain->save();
+
+                return $domain;
+            });
         } catch (Throwable $exception) {
-            $domain->update(['status' => 'failed']);
+            if ($provisioned) {
+                try {
+                    $provisioner->request(['action' => 'delete_domain', 'username' => $user->username, 'domain_id' => $domainId]);
+                } catch (Throwable $cleanupException) {
+                    report($cleanupException);
+                }
+            }
             report($exception);
 
             return back()->withErrors(['subdomain' => 'Provisioning subdomain gagal: '.$exception->getMessage()]);
         }
+
+        try {
+            HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dibuat', 'deskripsi' => 'Subdomain '.$domain->subdomain.'.'.$domain->root_domain.' berhasil dibuat.']);
+        } catch (Throwable $exception) {
+            report($exception);
+        }
+
+        return redirect()->route('portal.domains')->with('status', 'Subdomain berhasil dibuat. SSL dan DNS dikelola sesuai dukungan infrastruktur.');
     }
 
     public function destroy(Request $request, int $domain, HostingProvisioner $provisioner): RedirectResponse
