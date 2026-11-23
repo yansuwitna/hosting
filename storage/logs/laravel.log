@@ -1082,3 +1082,12 @@
 #52 /root/app/public/index.php(9): Illuminate\\Foundation\\Application->handleRequest()
 #53 {main}
 "} 
+[2026-11-23 05:38:56] local.ERROR: Command "tinker" is not defined. {"exception":"[object] (Symfony\\Component\\Console\\Exception\\CommandNotFoundException(code: 0): Command \"tinker\" is not defined. at /root/app/vendor/symfony/console/Application.php:760)
+[stacktrace]
+#0 /root/app/vendor/symfony/console/Application.php(299): Symfony\\Component\\Console\\Application->find()
+#1 /root/app/vendor/symfony/console/Application.php(196): Symfony\\Component\\Console\\Application->doRun()
+#2 /root/app/vendor/laravel/framework/src/Illuminate/Foundation/Console/Kernel.php(205): Symfony\\Component\\Console\\Application->run()
+#3 /root/app/vendor/laravel/framework/src/Illuminate/Foundation/Application.php(1243): Illuminate\\Foundation\\Console\\Kernel->handle()
+#4 /root/app/artisan(12): Illuminate\\Foundation\\Application->handleCommand()
+#5 {main}
+"} 

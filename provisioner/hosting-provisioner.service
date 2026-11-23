@@ -20,13 +20,13 @@ RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=yes
-ProtectHome=true
+ProtectHome=no
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/srv/hosting
+ReadWritePaths=/srv/hosting /home
 
 [Install]
 WantedBy=multi-user.target

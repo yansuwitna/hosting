@@ -68,7 +68,6 @@ class PortalUserController extends Controller
             'password.confirmed' => 'Konfirmasi password tidak cocok.',
         ]);
 
-        // Persist portal records first so a database failure cannot leave an OS account behind.
         // The model's hashed cast stores only a bcrypt/Argon2 hash.
         DB::transaction(function () use ($data): void {
                 $user = PortalUser::query()->create($data);

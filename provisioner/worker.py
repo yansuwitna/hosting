@@ -58,6 +58,25 @@ def database_sql(statement):
     )
 
 
+def hosting_home_path(username):
+    return os.path.join(HOSTING_ROOT, username)
+
+
+def os_home_path(username):
+    return os.path.join("/home", username)
+
+
+def validate_home_root():
+    if os.path.islink("/home"):
+        raise ProvisioningError("/home cannot be a symbolic link")
+    try:
+        info = os.stat("/home")
+    except OSError as error:
+        raise ProvisioningError("/home is not accessible") from error
+    if not os.path.isdir("/home") or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ProvisioningError("/home must be a root-owned directory not writable by other users")
+
+
 def write_config(path, content):
     temporary_path = path + ".new"
     descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
@@ -237,8 +256,10 @@ def create_account(payload):
         raise ProvisioningError("hosting root must be a root-owned directory not writable by other users")
     os.chown(HOSTING_ROOT, 0, 0)
     os.chmod(HOSTING_ROOT, 0o711)
-    home = os.path.join(HOSTING_ROOT, username)
-    if os.path.lexists(home):
+    home = hosting_home_path(username)
+    os_home = os_home_path(username)
+    validate_home_root()
+    if os.path.lexists(home) or os.path.lexists(os_home):
         raise ProvisioningError("account directory already exists")
 
     database_name = f"hosting_{account_id}"
@@ -250,9 +271,12 @@ def create_account(payload):
     user_created = False
 
     try:
-        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", home, "--shell", "/usr/sbin/nologin", "--user-group", username])
+        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", os_home, "--shell", "/usr/sbin/nologin", "--user-group", username])
         user_created = True
         account = pwd.getpwnam(username)
+        os.mkdir(os_home, 0o750)
+        os.chown(os_home, account.pw_uid, account.pw_gid)
+        os.chmod(os_home, 0o750)
 
         os.mkdir(home, 0o750)
         web_gid = grp.getgrnam("www-data").gr_gid
@@ -318,6 +342,8 @@ def create_account(payload):
                 pass
         if os.path.isdir(home) and not os.path.islink(home):
             shutil.rmtree(home, ignore_errors=True)
+        if os.path.isdir(os_home) and not os.path.islink(os_home):
+            shutil.rmtree(os_home, ignore_errors=True)
         raise
 
 
@@ -332,12 +358,27 @@ def create_hosting_user(payload):
     username = validate_os_username(payload)
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
+    os_home = os_home_path(username)
+    hosting_home = hosting_home_path(username)
+    validate_home_root()
     try:
-        pwd.getpwnam(username)
+        existing_account = pwd.getpwnam(username)
     except KeyError:
-        pass
-    else:
-        raise ProvisioningError("Linux username already exists")
+        existing_account = None
+
+    if existing_account is not None:
+        try:
+            private_group = grp.getgrnam(username)
+        except KeyError as error:
+            raise ProvisioningError("existing Linux account does not have its hosting group") from error
+        if (existing_account.pw_dir != os_home or existing_account.pw_shell != "/usr/sbin/nologin"
+                or existing_account.pw_gid != private_group.gr_gid):
+            raise ProvisioningError("Linux username already belongs to a different system account")
+        if os.path.islink(os_home) or not os.path.isdir(os_home) or os.stat(os_home).st_uid != existing_account.pw_uid:
+            raise ProvisioningError("existing Linux home directory is missing or unsafe")
+        if os.path.islink(hosting_home) or not os.path.isdir(hosting_home) or os.stat(hosting_home).st_uid != existing_account.pw_uid:
+            raise ProvisioningError("existing hosting directory is missing or unsafe")
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "status": "already-created"}
 
     os.makedirs(HOSTING_ROOT, mode=0o711, exist_ok=True)
     if os.path.islink(HOSTING_ROOT):
@@ -345,16 +386,19 @@ def create_hosting_user(payload):
     root_stat = os.stat(HOSTING_ROOT)
     if not os.path.isdir(HOSTING_ROOT) or root_stat.st_uid != 0 or root_stat.st_mode & 0o022:
         raise ProvisioningError("hosting root must be a root-owned directory not writable by other users")
-    home = os.path.join(HOSTING_ROOT, username)
-    if os.path.lexists(home):
+    home = hosting_home
+    if os.path.lexists(home) or os.path.lexists(os_home):
         raise ProvisioningError("account directory already exists")
 
     user_created = False
     try:
-        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", home, "--shell", "/usr/sbin/nologin", "--user-group", username])
+        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", os_home, "--shell", "/usr/sbin/nologin", "--user-group", username])
         user_created = True
         account = pwd.getpwnam(username)
         web_gid = grp.getgrnam("www-data").gr_gid
+        os.mkdir(os_home, 0o750)
+        os.chown(os_home, account.pw_uid, account.pw_gid)
+        os.chmod(os_home, 0o750)
         os.mkdir(home, 0o750)
         os.chown(home, account.pw_uid, web_gid)
         os.chmod(home, 0o710)
@@ -372,6 +416,8 @@ def create_hosting_user(payload):
                 pass
         if os.path.isdir(home) and not os.path.islink(home):
             shutil.rmtree(home, ignore_errors=True)
+        if os.path.isdir(os_home) and not os.path.islink(os_home):
+            shutil.rmtree(os_home, ignore_errors=True)
         raise
 
 
