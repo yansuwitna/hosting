@@ -27,6 +27,7 @@ class DomainManagementController extends Controller
             'domains' => HostingDomain::query()->where('username', $user->username)->latest()->get(),
             'rootDomains' => config('hosting.root_domains', []),
             'domainQuota' => $user->hostingSettings?->domain_quota ?? 0,
+            'publicHtmlRoot' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html',
         ]);
     }
 
@@ -123,7 +124,12 @@ class DomainManagementController extends Controller
         } catch (Throwable $exception) {
             if ($provisioned) {
                 try {
-                    $provisioner->request(['action' => 'delete_domain', 'username' => $user->username, 'domain_id' => $domainId]);
+                    $provisioner->request([
+                        'action' => 'delete_domain',
+                        'username' => $user->username,
+                        'domain_id' => $domainId,
+                        'domain' => $data['subdomain'].'.'.$data['root_domain'],
+                    ]);
                 } catch (Throwable $cleanupException) {
                     report($cleanupException);
                 }
@@ -148,8 +154,13 @@ class DomainManagementController extends Controller
         $resource = HostingDomain::query()->where('username', $user->username)->findOrFail($domain);
 
         try {
-            $provisioner->request(['action' => 'delete_domain', 'username' => $user->username, 'domain_id' => $resource->id]);
             $domainName = $resource->subdomain.'.'.$resource->root_domain;
+            $provisioner->request([
+                'action' => 'delete_domain',
+                'username' => $user->username,
+                'domain_id' => $resource->id,
+                'domain' => $domainName,
+            ]);
             $resource->delete();
             HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dihapus', 'deskripsi' => 'Subdomain '.$domainName.' dihapus; file website dan database tetap disimpan.']);
 
@@ -158,6 +169,62 @@ class DomainManagementController extends Controller
             report($exception);
 
             return back()->withErrors(['domain' => 'Domain belum dapat dinonaktifkan karena worker provisioning tidak tersedia.']);
+        }
+    }
+
+    public function update(Request $request, int $domain, HostingProvisioner $provisioner): RedirectResponse
+    {
+        $data = $request->validate([
+            'document_root' => ['required', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
+        ]);
+        $user = $request->user('portal');
+        $resource = HostingDomain::query()->where('username', $user->username)->findOrFail($domain);
+        $domainName = $resource->subdomain.'.'.$resource->root_domain;
+        $publicHtmlRoot = rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html';
+        $oldPrefix = $publicHtmlRoot.'/';
+        if (! str_starts_with($resource->document_root, $oldPrefix)) {
+            return back()->withErrors(['document_root' => 'Folder domain saat ini berada di luar public_html akun Anda.']);
+        }
+        $oldRelativeRoot = substr($resource->document_root, strlen($oldPrefix));
+        $newDocumentRoot = $oldPrefix.$data['document_root'];
+
+        try {
+            $provisioner->request([
+                'action' => 'update_domain_root',
+                'username' => $user->username,
+                'domain_id' => $resource->id,
+                'domain' => $domainName,
+                'document_root' => $data['document_root'],
+            ]);
+
+            try {
+                DB::transaction(fn () => $resource->update(['document_root' => $newDocumentRoot]));
+            } catch (Throwable $exception) {
+                try {
+                    $provisioner->request([
+                        'action' => 'update_domain_root',
+                        'username' => $user->username,
+                        'domain_id' => $resource->id,
+                        'domain' => $domainName,
+                        'document_root' => $oldRelativeRoot,
+                    ]);
+                } catch (Throwable $rollbackException) {
+                    report($rollbackException);
+                }
+                throw $exception;
+            }
+
+            HostingActivity::query()->create([
+                'username' => $user->username,
+                'aktivitas' => 'domain_diperbarui',
+                'deskripsi' => 'Folder document root '.$domainName.' diubah.',
+            ]);
+
+            return back()->with('status', 'Folder website dan konfigurasi Nginx berhasil diperbarui.');
+        } catch (Throwable $exception) {
+            report($exception);
+
+            return back()->withErrors(['document_root' => 'Folder website gagal diperbarui: '.$exception->getMessage()]);
         }
     }
 }

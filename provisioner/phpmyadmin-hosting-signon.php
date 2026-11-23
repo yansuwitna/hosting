@@ -28,7 +28,7 @@ $context = stream_context_create([
     ],
 ]);
 
-$response = @file_get_contents('https://panel.tkj-smkn1abang.my.id/api/phpmyadmin/sso/consume', false, $context);
+$response = @file_get_contents('https://php.tkj-smkn1abang.my.id/api/phpmyadmin/sso/consume', false, $context);
 $statusLine = $http_response_header[0] ?? '';
 $credentials = is_string($response) ? json_decode($response, true) : null;
 if (!preg_match('/\s2\d\d\s/', $statusLine) || !is_array($credentials)

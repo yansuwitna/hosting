@@ -163,7 +163,11 @@ class PortalUserController extends Controller
                 'database_username' => $database->database_username,
             ])->values()->all();
         $databaseAccount = HostingDatabaseAccount::query()->where('username', $user->username)->value('database_username');
-        $domains = $user->domains()->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+        $domains = $user->domains()->get(['id', 'subdomain', 'root_domain'])
+            ->map(fn ($domain) => [
+                'id' => (int) $domain->id,
+                'domain' => $domain->subdomain.'.'.$domain->root_domain,
+            ])->values()->all();
 
         try {
             $provisioner->request([

@@ -75,6 +75,20 @@ def run(args, *, input_text=None):
     return result.stdout.strip()
 
 
+def schedule_php_fpm_reload():
+    unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
+    run([
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--collect",
+        f"--unit={unit_name}",
+        "--on-active=3s",
+        "/usr/bin/systemctl",
+        "reload",
+        f"php{PHP_FPM_VERSION}-fpm",
+    ])
+
+
 def sql_string(value):
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
@@ -246,7 +260,7 @@ php_admin_value[sys_temp_dir] = {home}/tmp
         created_paths.append(nginx_enabled)
         run(["/usr/sbin/nginx", "-t"])
         if pool is not None:
-            run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+            schedule_php_fpm_reload()
         run(["/usr/bin/systemctl", "reload", "nginx"])
     except Exception:
         for path in reversed(created_paths):
@@ -262,7 +276,7 @@ php_admin_value[sys_temp_dir] = {home}/tmp
         if pool is not None:
             try:
                 run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-                run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+                schedule_php_fpm_reload()
             except Exception:
                 pass
         raise
@@ -378,7 +392,7 @@ def create_account(payload):
                 run(["/usr/bin/systemctl", "reload", "nginx"])
                 if runtime == "php":
                     run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-                    run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+                    schedule_php_fpm_reload()
             except Exception:
                 pass
         if database_created or database_user_created:
@@ -643,8 +657,8 @@ def create_domain(payload):
                 pass
         raise
 
-    nginx_available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
-    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"
+    nginx_available = f"/etc/nginx/sites-available/{domain}.conf"
+    nginx_enabled = f"/etc/nginx/sites-enabled/{domain}.conf"
     if os.path.lexists(nginx_available) or os.path.lexists(nginx_enabled):
         for path in reversed(created_directories):
             try:
@@ -713,7 +727,7 @@ def create_domain(payload):
             run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
         run(["/usr/sbin/nginx", "-t"])
         if pool_created:
-            run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+            schedule_php_fpm_reload()
         run(["/usr/bin/systemctl", "reload", "nginx"])
     except Exception:
         if enabled_created:
@@ -754,11 +768,111 @@ def delete_domain(payload):
     domain_id = payload.get("domain_id")
     if type(domain_id) is not int or domain_id < 1:
         raise ProvisioningError("invalid domain id")
-    changed = remove_managed_domain_config(username, domain_id)
+    domain = validate_hosting_domain(payload.get("domain")) if payload.get("domain") is not None else None
+    changed = remove_managed_domain_config(username, domain_id, domain)
     if changed:
         run(["/usr/sbin/nginx", "-t"])
         run(["/usr/bin/systemctl", "reload", "nginx"])
     return {"ok": True, "username": username, "domain_id": domain_id, "status": "disabled"}
+
+
+def update_domain_root(payload):
+    username = validate_os_username(payload)
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    domain = validate_hosting_domain(payload.get("domain"))
+    relative_root = payload.get("document_root")
+    if (not isinstance(relative_root, str) or len(relative_root) > 180
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+        raise ProvisioningError("invalid document root")
+
+    try:
+        account = pwd.getpwnam(username)
+        private_group = grp.getgrnam(username)
+    except KeyError as error:
+        raise ProvisioningError("hosting Linux account does not exist") from error
+    public_html = public_html_path(username)
+    if (account.pw_dir != os_home_path(username) or account.pw_shell != "/usr/sbin/nologin"
+            or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
+            or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
+        raise ProvisioningError("hosting document root is missing or unsafe")
+
+    config_paths = [
+        (f"/etc/nginx/sites-available/{domain}.conf", f"/etc/nginx/sites-enabled/{domain}.conf"),
+        (f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf", f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"),
+    ]
+    existing_configs = [(available, enabled) for available, enabled in config_paths if os.path.lexists(available) or os.path.lexists(enabled)]
+    if len(existing_configs) != 1:
+        raise ProvisioningError("domain configuration is missing or ambiguous")
+    available, enabled = existing_configs[0]
+    if (os.path.islink(available) or not os.path.isfile(available) or not os.path.islink(enabled)
+            or os.path.realpath(enabled) != os.path.realpath(available)):
+        raise ProvisioningError("domain configuration path is unsafe")
+
+    try:
+        with open(available, encoding="utf-8") as config_file:
+            previous_config = config_file.read()
+    except OSError as error:
+        raise ProvisioningError("could not inspect domain configuration") from error
+    server_names = [line.strip()[12:].rstrip(";").strip() for line in previous_config.splitlines() if line.strip().startswith("server_name ")]
+    root_lines = [line.strip()[5:].rstrip(";").strip() for line in previous_config.splitlines() if line.strip().startswith("root ")]
+    public_prefix = public_html + "/"
+    if len(server_names) != 1 or server_names[0] != domain or len(root_lines) != 1 or not root_lines[0].startswith(public_prefix):
+        raise ProvisioningError("domain configuration does not belong to this user")
+    current_relative_root = root_lines[0][len(public_prefix):]
+    if (not current_relative_root or len(current_relative_root) > 180
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", current_relative_root)):
+        raise ProvisioningError("current domain folder is invalid")
+
+    target_root = os.path.join(public_html, *relative_root.split("/"))
+    created_directories = []
+    current_path = public_html
+    web_gid = grp.getgrnam("www-data").gr_gid
+    try:
+        for segment in relative_root.split("/"):
+            current_path = os.path.join(current_path, segment)
+            if os.path.islink(current_path):
+                raise ProvisioningError("document root cannot contain symbolic links")
+            if os.path.lexists(current_path):
+                if not os.path.isdir(current_path) or os.stat(current_path).st_uid != account.pw_uid:
+                    raise ProvisioningError("document root exists and is not owned by this user")
+            else:
+                os.mkdir(current_path, 0o2750)
+                os.chown(current_path, account.pw_uid, web_gid)
+                os.chmod(current_path, 0o2750)
+                created_directories.append(current_path)
+        if created_directories:
+            configure_file_manager_permissions(username, account)
+
+        new_config, replacements = re.subn(
+            r"(?m)^(\s*root\s+)[^;]+;\s*$",
+            lambda match: f"{match.group(1)}{target_root};",
+            previous_config,
+        )
+        if replacements != 1:
+            raise ProvisioningError("domain configuration must have exactly one document root")
+        write_config(available, new_config)
+        try:
+            run(["/usr/sbin/nginx", "-t"])
+            run(["/usr/bin/systemctl", "reload", "nginx"])
+        except Exception:
+            write_config(available, previous_config)
+            try:
+                run(["/usr/sbin/nginx", "-t"])
+                run(["/usr/bin/systemctl", "reload", "nginx"])
+            except Exception:
+                pass
+            raise
+    except Exception:
+        for path in reversed(created_directories):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        raise
+
+    return {"ok": True, "domain_id": domain_id, "domain": domain, "document_root": target_root, "status": "updated"}
 
 
 def validate_user_databases(username, databases):
@@ -892,25 +1006,40 @@ def remove_managed_config(path, expected_target=None):
     return True
 
 
-def remove_managed_domain_config(username, domain_id):
-    available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
-    enabled = f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"
-    if os.path.isfile(available) and not os.path.islink(available):
-        try:
-            with open(available, encoding="utf-8") as config_file:
-                contents = config_file.read()
-        except OSError as error:
-            raise ProvisioningError("could not inspect managed domain configuration") from error
-        root_prefix = public_html_path(username) + "/"
-        root_lines = [line.strip()[5:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("root ")]
-        if len(root_lines) != 1 or not root_lines[0].startswith(root_prefix):
-            raise ProvisioningError("domain configuration does not belong to this user")
-        relative_root = root_lines[0][len(root_prefix):]
-        if (len(relative_root) > 180
-                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
-            raise ProvisioningError("domain configuration has an invalid document root")
-    changed = remove_managed_config(enabled, available)
-    return remove_managed_config(available) or changed
+def validate_hosting_domain(domain):
+    if not isinstance(domain, str) or not DOMAIN_RE.fullmatch(domain.lower()):
+        raise ProvisioningError("invalid hosting domain")
+    subdomain, root_domain = domain.lower().split(".", 1)
+    if not SUBDOMAIN_RE.fullmatch(subdomain) or root_domain not in hosting_root_domains():
+        raise ProvisioningError("hosting domain is not configured")
+    return domain.lower()
+
+
+def remove_managed_domain_config(username, domain_id, domain=None):
+    legacy_available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
+    paths = []
+    if domain is not None:
+        paths.append((f"/etc/nginx/sites-available/{domain}.conf", f"/etc/nginx/sites-enabled/{domain}.conf"))
+    paths.append((legacy_available, f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"))
+    changed = False
+    for available, enabled in paths:
+        if os.path.isfile(available) and not os.path.islink(available):
+            try:
+                with open(available, encoding="utf-8") as config_file:
+                    contents = config_file.read()
+            except OSError as error:
+                raise ProvisioningError("could not inspect managed domain configuration") from error
+            root_prefix = public_html_path(username) + "/"
+            root_lines = [line.strip()[5:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("root ")]
+            if len(root_lines) != 1 or not root_lines[0].startswith(root_prefix):
+                raise ProvisioningError("domain configuration does not belong to this user")
+            relative_root = root_lines[0][len(root_prefix):]
+            if (len(relative_root) > 180
+                    or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+                raise ProvisioningError("domain configuration has an invalid document root")
+        changed = remove_managed_config(enabled, available) or changed
+        changed = remove_managed_config(available) or changed
+    return changed
 
 
 def validate_domain_ids(domain_ids):
@@ -918,11 +1047,17 @@ def validate_domain_ids(domain_ids):
         raise ProvisioningError("invalid domain cleanup list")
     result = []
     seen = set()
-    for domain_id in domain_ids:
+    for entry in domain_ids:
+        if isinstance(entry, dict):
+            domain_id = entry.get("id")
+            domain = validate_hosting_domain(entry.get("domain"))
+        else:
+            domain_id = entry
+            domain = None
         if type(domain_id) is not int or domain_id < 1 or domain_id in seen:
             raise ProvisioningError("invalid domain cleanup entry")
         seen.add(domain_id)
-        result.append(domain_id)
+        result.append((domain_id, domain))
     return result
 
 
@@ -971,8 +1106,8 @@ def delete_hosting_user(payload):
     pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
     nginx_changed = remove_managed_config(nginx_enabled, nginx_available)
     nginx_changed = remove_managed_config(nginx_available) or nginx_changed
-    for domain_id in domain_ids:
-        nginx_changed = remove_managed_domain_config(username, domain_id) or nginx_changed
+    for domain_id, domain in domain_ids:
+        nginx_changed = remove_managed_domain_config(username, domain_id, domain) or nginx_changed
     pool_changed = remove_managed_config(pool_file)
 
     if nginx_changed:
@@ -980,7 +1115,7 @@ def delete_hosting_user(payload):
         run(["/usr/bin/systemctl", "reload", "nginx"])
     if pool_changed:
         run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-        run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+        schedule_php_fpm_reload()
 
     for database_name, database_username in databases:
         database_sql(f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n")
@@ -1035,6 +1170,8 @@ def process_connection(conn):
         result = create_domain(payload)
     elif action == "delete_domain":
         result = delete_domain(payload)
+    elif action == "update_domain_root":
+        result = update_domain_root(payload)
     elif action == "create_database":
         result = create_hosting_database(payload)
     elif action == "delete_database":

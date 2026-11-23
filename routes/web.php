@@ -52,6 +52,7 @@ Route::middleware('auth:portal')->group(function () {
         Route::get('/domains/check-availability', [DomainManagementController::class, 'checkAvailability'])->name('domains.check');
         Route::get('/domains', [DomainManagementController::class, 'index'])->name('domains');
         Route::post('/domains', [DomainManagementController::class, 'store'])->name('domains.store');
+        Route::put('/domains/{domain}', [DomainManagementController::class, 'update'])->whereNumber('domain')->name('domains.update');
         Route::delete('/domains/{domain}', [DomainManagementController::class, 'destroy'])->whereNumber('domain')->name('domains.destroy');
         Route::get('/databases', [DatabaseManagementController::class, 'index'])->name('databases');
         Route::post('/databases', [DatabaseManagementController::class, 'store'])->name('databases.store');

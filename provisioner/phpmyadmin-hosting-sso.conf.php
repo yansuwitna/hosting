@@ -10,6 +10,6 @@ $cfg['Servers'][1]['SignonCookieParams'] = [
     'secure' => true,
     'httponly' => true,
 ];
-$cfg['Servers'][1]['SignonURL'] = 'https://panel.tkj-smkn1abang.my.id/login';
-$cfg['Servers'][1]['LogoutURL'] = 'https://panel.tkj-smkn1abang.my.id/login';
+$cfg['Servers'][1]['SignonURL'] = 'https://php.tkj-smkn1abang.my.id/login';
+$cfg['Servers'][1]['LogoutURL'] = 'https://php.tkj-smkn1abang.my.id/login';
 $cfg['Servers'][1]['host'] = 'localhost';
