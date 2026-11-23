@@ -15,7 +15,7 @@ class HostingProvisioner
             throw new RuntimeException('Layanan provisioning tidak tersedia.');
         }
 
-        stream_set_timeout($connection, 20);
+        stream_set_timeout($connection, ($payload['action'] ?? null) === 'delete_user' ? 300 : 20);
         $encoded = json_encode($payload, JSON_THROW_ON_ERROR);
         if (strlen($encoded) > 1_000_000) {
             fclose($connection);

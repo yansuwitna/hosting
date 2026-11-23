@@ -557,13 +557,22 @@ def delete_hosting_user(payload):
         run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
 
     for database_name, database_username in databases:
-        database_sql(
-            f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n"
-            f"DROP DATABASE IF EXISTS `{database_name}`;\n"
-        )
+        database_sql(f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n")
+        database_sql(f"DROP DATABASE IF EXISTS `{database_name}`;\n")
 
     if account is not None:
         run(["/usr/sbin/userdel", username])
+    try:
+        private_group = grp.getgrnam(username)
+    except KeyError:
+        private_group = None
+    if private_group is not None:
+        group_in_use = private_group.gr_mem or any(user.pw_gid == private_group.gr_gid for user in pwd.getpwall())
+        if not group_in_use:
+            try:
+                run(["/usr/sbin/groupdel", username])
+            except ProvisioningError:
+                pass
     for path in (os_home, hosting_home):
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
