@@ -3,6 +3,7 @@
 
 import json
 import grp
+import hashlib
 import os
 import pwd
 import re
@@ -465,6 +466,111 @@ def create_hosting_user(payload):
         raise
 
 
+def validate_user_databases(username, databases):
+    if not isinstance(databases, list) or len(databases) > 100:
+        raise ProvisioningError("invalid database cleanup list")
+    database_prefix = "hp" + hashlib.sha256(username.encode()).hexdigest()[:8] + "_"
+    user_prefix = "h" + hashlib.sha256(username.encode()).hexdigest()[:10] + "_"
+    validated = []
+    seen_names = set()
+    seen_users = set()
+    for item in databases:
+        if not isinstance(item, dict):
+            raise ProvisioningError("invalid database cleanup entry")
+        name = item.get("database_name")
+        db_user = item.get("database_username")
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{2,63}", name)
+                or not name.startswith(database_prefix)):
+            raise ProvisioningError("database name does not belong to this hosting user")
+        if (not isinstance(db_user, str) or not re.fullmatch(r"[a-z][a-z0-9_]{2,31}", db_user)
+                or not db_user.startswith(user_prefix)):
+            raise ProvisioningError("database username does not belong to this hosting user")
+        if name in seen_names or db_user in seen_users:
+            raise ProvisioningError("duplicate database cleanup entry")
+        seen_names.add(name)
+        seen_users.add(db_user)
+        validated.append((name, db_user))
+    return validated
+
+
+def remove_managed_config(path, expected_target=None):
+    if not os.path.lexists(path):
+        return False
+    if os.path.islink(path):
+        if expected_target is None or os.path.realpath(path) != os.path.realpath(expected_target):
+            raise ProvisioningError("refusing to remove an unexpected configuration symlink")
+        os.unlink(path)
+        return True
+    if not os.path.isfile(path):
+        raise ProvisioningError("refusing to remove a non-file configuration path")
+    os.unlink(path)
+    return True
+
+
+def delete_hosting_user(payload):
+    username = validate_os_username(payload)
+    databases = validate_user_databases(username, payload.get("databases", []))
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+
+    os_home = os_home_path(username)
+    hosting_home = hosting_home_path(username)
+    validate_home_root()
+    if os.path.islink(HOSTING_ROOT):
+        raise ProvisioningError("hosting root cannot be a symbolic link")
+    hosting_root_stat = os.stat(HOSTING_ROOT)
+    if not os.path.isdir(HOSTING_ROOT) or hosting_root_stat.st_uid != 0 or hosting_root_stat.st_mode & 0o022:
+        raise ProvisioningError("hosting root must be a root-owned directory not writable by other users")
+    account = None
+    try:
+        account = pwd.getpwnam(username)
+    except KeyError:
+        pass
+
+    if account is not None:
+        try:
+            private_group = grp.getgrnam(username)
+        except KeyError as error:
+            raise ProvisioningError("Linux account is missing its private hosting group") from error
+        if (account.pw_dir != os_home or account.pw_shell != "/usr/sbin/nologin"
+                or account.pw_gid != private_group.gr_gid):
+            raise ProvisioningError("refusing to delete a non-hosting Linux account")
+
+    for path in (os_home, hosting_home):
+        if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
+            raise ProvisioningError("refusing to delete an unsafe hosting directory")
+        if account is not None and os.path.isdir(path) and os.stat(path).st_uid != account.pw_uid:
+            raise ProvisioningError("hosting directory is not owned by the matching Linux user")
+
+    nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
+    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
+    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
+    nginx_changed = remove_managed_config(nginx_enabled, nginx_available)
+    nginx_changed = remove_managed_config(nginx_available) or nginx_changed
+    pool_changed = remove_managed_config(pool_file)
+
+    if nginx_changed:
+        run(["/usr/sbin/nginx", "-t"])
+        run(["/usr/bin/systemctl", "reload", "nginx"])
+    if pool_changed:
+        run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+        run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+
+    for database_name, database_username in databases:
+        database_sql(
+            f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n"
+            f"DROP DATABASE IF EXISTS `{database_name}`;\n"
+        )
+
+    if account is not None:
+        run(["/usr/sbin/userdel", username])
+    for path in (os_home, hosting_home):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+
+    return {"ok": True, "username": username, "status": "deleted"}
+
+
 def process_connection(conn):
     credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", credentials)
@@ -488,6 +594,8 @@ def process_connection(conn):
         result = create_account(payload)
     elif action == "create_user":
         result = create_hosting_user(payload)
+    elif action == "delete_user":
+        result = delete_hosting_user(payload)
     else:
         raise ProvisioningError("unsupported provisioning action")
     conn.sendall(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")

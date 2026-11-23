@@ -119,12 +119,30 @@ class PortalUserController extends Controller
         return redirect()->route('admin.users.index')->with('status', 'Data pengguna berhasil diperbarui.');
     }
 
-    public function destroy(string $username): RedirectResponse
+    public function destroy(string $username, HostingProvisioner $provisioner): RedirectResponse
     {
         $user = PortalUser::query()->whereKey($username)->firstOrFail();
+
+        $databases = $user->hostingDatabases()->get(['database_name', 'database_username'])
+            ->map(fn ($database) => [
+                'database_name' => $database->database_name,
+                'database_username' => $database->database_username,
+            ])->values()->all();
+
+        try {
+            $provisioner->request([
+                'action' => 'delete_user',
+                'username' => $user->username,
+                'databases' => $databases,
+            ]);
+        } catch (\Throwable $exception) {
+            report($exception);
+            return back()->withErrors(['delete' => 'Penghapusan resource gagal: '.$exception->getMessage()]);
+        }
+
         $user->delete();
 
-        return redirect()->route('admin.users.index')->with('status', 'Akun dan metadata hosting pengguna berhasil dihapus.');
+        return redirect()->route('admin.users.index')->with('status', 'Akun dan seluruh resource hosting pengguna berhasil dihapus.');
     }
 
     public function checkAvailability(Request $request): JsonResponse
