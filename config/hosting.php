@@ -8,6 +8,7 @@ return [
     ))),
     'provisioner_socket' => env('PROVISIONER_SOCKET', '/run/hosting-provisioner.sock'),
     'user_root' => env('HOSTING_ROOT', '/srv/hosting'),
+    'public_root' => env('HOSTING_PUBLIC_ROOT', '/home'),
     'phpmyadmin_url' => env('PHPMYADMIN_URL', 'https://db.tkj-smkn1abang.my.id'),
     'admin_seed_username' => env('ADMIN_SEED_USERNAME', 'admin'),
     'admin_seed_name' => env('ADMIN_SEED_NAME', 'Administrator'),

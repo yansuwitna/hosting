@@ -8,11 +8,11 @@ class TenantFileService
 {
     private function root(string $username): string
     {
-        if (! preg_match('/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{2,49}$/', $username)) {
+        if (! preg_match('/^[a-z_][a-z0-9_-]{2,31}$/', $username)) {
             throw new RuntimeException('Akun tidak valid.');
         }
 
-        return rtrim(config('hosting.user_root'), '/').'/'.$username.'/public_html';
+        return rtrim(config('hosting.public_root', '/home'), '/').'/'.$username.'/public_html';
     }
 
     private function resolve(string $username, string $relative = '', bool $allowMissing = false): string
@@ -111,13 +111,13 @@ class TenantFileService
         if (! is_dir($parent) || ! is_writable($parent)) throw new RuntimeException('Direktori tidak dapat ditulis.');
         if (file_exists($file) && ! is_file($file)) throw new RuntimeException('Path bukan file biasa.');
         file_put_contents($file, $contents, LOCK_EX);
-        chmod($file, 0640);
+        chmod($file, 0660);
     }
 
     public function createDirectory(string $username, string $path): void
     {
         $directory = $this->resolve($username, $path, true);
-        if (! mkdir($directory, 0750) && ! is_dir($directory)) throw new RuntimeException('Folder gagal dibuat.');
+        if (! mkdir($directory, 0770) && ! is_dir($directory)) throw new RuntimeException('Folder gagal dibuat.');
     }
 
     public function rename(string $username, string $path, string $newName): void
@@ -169,7 +169,7 @@ class TenantFileService
 
     private function copyDirectory(string $source, string $target): void
     {
-        if (! mkdir($target, 0750)) throw new RuntimeException('Folder tujuan gagal dibuat.');
+        if (! mkdir($target, 0770)) throw new RuntimeException('Folder tujuan gagal dibuat.');
         foreach (scandir($source) ?: [] as $entry) {
             if ($entry === '.' || $entry === '..') continue;
             $from = $source.'/'.$entry;

@@ -15,6 +15,7 @@ import sys
 
 SOCKET_PATH = os.environ.get("PROVISIONER_SOCKET", "/run/hosting-provisioner.sock")
 HOSTING_ROOT = os.environ.get("HOSTING_ROOT", "/srv/hosting")
+PUBLIC_ROOT = os.environ.get("HOSTING_PUBLIC_ROOT", "/home")
 ALLOWED_UID = int(os.environ.get("PROVISIONER_ALLOWED_UID", "-1"))
 MAX_REQUEST = 16_384
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
@@ -63,18 +64,44 @@ def hosting_home_path(username):
 
 
 def os_home_path(username):
-    return os.path.join("/home", username)
+    return os.path.join(PUBLIC_ROOT, username)
+
+
+def public_html_path(username):
+    return os.path.join(os_home_path(username), "public_html")
 
 
 def validate_home_root():
-    if os.path.islink("/home"):
-        raise ProvisioningError("/home cannot be a symbolic link")
+    if os.path.islink(PUBLIC_ROOT):
+        raise ProvisioningError("hosting public root cannot be a symbolic link")
     try:
-        info = os.stat("/home")
+        info = os.stat(PUBLIC_ROOT)
     except OSError as error:
-        raise ProvisioningError("/home is not accessible") from error
-    if not os.path.isdir("/home") or info.st_uid != 0 or info.st_mode & 0o022:
-        raise ProvisioningError("/home must be a root-owned directory not writable by other users")
+        raise ProvisioningError("hosting public root is not accessible") from error
+    if not os.path.isdir(PUBLIC_ROOT) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ProvisioningError("hosting public root must be a root-owned directory not writable by other users")
+
+
+def configure_file_manager_permissions(username, account):
+    home = os_home_path(username)
+    public_html = public_html_path(username)
+    if os.path.islink(home) or os.path.islink(public_html):
+        raise ProvisioningError("hosting home cannot contain symbolic links")
+    if not os.path.isdir(home) or not os.path.isdir(public_html):
+        raise ProvisioningError("hosting public directory has not been created")
+    if os.stat(home).st_uid != account.pw_uid or os.stat(public_html).st_uid != account.pw_uid:
+        raise ProvisioningError("hosting directories must be owned by the matching Linux user")
+
+    web_gid = grp.getgrnam("www-data").gr_gid
+    os.chown(home, account.pw_uid, web_gid)
+    os.chmod(home, 0o710)
+    os.chown(public_html, account.pw_uid, web_gid)
+    os.chmod(public_html, 0o2750)
+    run(["/usr/bin/setfacl", "-m", "u:hosting-panel:--x", home])
+    run(["/usr/bin/setfacl", "-m", "u:hosting-panel:rwx,m::rwx", public_html])
+    default_acl = f"u::rwx,u:hosting-panel:rwx,u:{username}:rwx,g::r-x,m::rwx,o::---"
+    run(["/usr/bin/find", public_html, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", default_acl, "{}", "+"])
+    run(["/usr/bin/setfacl", "-R", "-m", "u:hosting-panel:rwX", public_html])
 
 
 def write_config(path, content):
@@ -101,7 +128,7 @@ def configure_site(username, subdomain, runtime):
         raise ProvisioningError("Node.js publishing is not available yet")
 
     domain = f"{subdomain}.{HOSTING_DOMAIN}"
-    home = os.path.join(HOSTING_ROOT, username)
+    home = os_home_path(username)
     nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
     nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
     pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
@@ -275,18 +302,17 @@ def create_account(payload):
         user_created = True
         account = pwd.getpwnam(username)
         os.mkdir(os_home, 0o750)
-        os.chown(os_home, account.pw_uid, account.pw_gid)
-        os.chmod(os_home, 0o750)
-
-        os.mkdir(home, 0o750)
         web_gid = grp.getgrnam("www-data").gr_gid
-        os.chown(home, account.pw_uid, web_gid)
-        os.chmod(home, 0o710)
+        os.chown(os_home, account.pw_uid, web_gid)
+        os.chmod(os_home, 0o710)
+        os.mkdir(hosting_home_path(username), 0o700)
+        os.chown(hosting_home_path(username), account.pw_uid, account.pw_gid)
         for folder, mode in (("public_html", 0o2750), ("app", 0o700), ("logs", 0o700), ("tmp", 0o700)):
-            path = os.path.join(home, folder)
+            path = os.path.join(os_home, folder)
             os.mkdir(path, mode)
             os.chown(path, account.pw_uid, web_gid if folder == "public_html" else account.pw_gid)
             os.chmod(path, mode)
+        configure_file_manager_permissions(username, account)
 
         db_account = f"{sql_string(database_user)}@'localhost'"
         database_sql(f"CREATE DATABASE `{database_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n")
@@ -304,6 +330,7 @@ def create_account(payload):
             "subdomain": subdomain,
             "runtime": runtime,
             "home": home,
+            "hosting_root": hosting_home_path(username),
             "database_name": database_name,
             "database_username": database_user,
             "database_password": database_password,
@@ -340,8 +367,8 @@ def create_account(payload):
                 run(["/usr/sbin/userdel", username])
             except Exception:
                 pass
-        if os.path.isdir(home) and not os.path.islink(home):
-            shutil.rmtree(home, ignore_errors=True)
+        if os.path.isdir(hosting_home_path(username)) and not os.path.islink(hosting_home_path(username)):
+            shutil.rmtree(hosting_home_path(username), ignore_errors=True)
         if os.path.isdir(os_home) and not os.path.islink(os_home):
             shutil.rmtree(os_home, ignore_errors=True)
         raise
@@ -378,6 +405,22 @@ def create_hosting_user(payload):
             raise ProvisioningError("existing Linux home directory is missing or unsafe")
         if os.path.islink(hosting_home) or not os.path.isdir(hosting_home) or os.stat(hosting_home).st_uid != existing_account.pw_uid:
             raise ProvisioningError("existing hosting directory is missing or unsafe")
+        legacy_public_html = os.path.join(hosting_home, "public_html")
+        if os.path.isdir(legacy_public_html) and not os.path.lexists(public_html_path(username)):
+            shutil.move(legacy_public_html, public_html_path(username))
+        for folder in ("app", "logs", "tmp"):
+            legacy_path = os.path.join(hosting_home, folder)
+            home_path = os.path.join(os_home, folder)
+            if os.path.isdir(legacy_path) and not os.path.lexists(home_path):
+                shutil.move(legacy_path, home_path)
+            elif not os.path.lexists(home_path):
+                os.mkdir(home_path, 0o700)
+                os.chown(home_path, existing_account.pw_uid, existing_account.pw_gid)
+                os.chmod(home_path, 0o700)
+        if not os.path.isdir(public_html_path(username)):
+            os.mkdir(public_html_path(username), 0o2750)
+            os.chown(public_html_path(username), existing_account.pw_uid, grp.getgrnam("www-data").gr_gid)
+        configure_file_manager_permissions(username, existing_account)
         return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "status": "already-created"}
 
     os.makedirs(HOSTING_ROOT, mode=0o711, exist_ok=True)
@@ -396,18 +439,19 @@ def create_hosting_user(payload):
         user_created = True
         account = pwd.getpwnam(username)
         web_gid = grp.getgrnam("www-data").gr_gid
-        os.mkdir(os_home, 0o750)
-        os.chown(os_home, account.pw_uid, account.pw_gid)
-        os.chmod(os_home, 0o750)
-        os.mkdir(home, 0o750)
+        os.mkdir(home, 0o700)
         os.chown(home, account.pw_uid, web_gid)
-        os.chmod(home, 0o710)
+        os.chmod(home, 0o700)
+        os.mkdir(os_home, 0o750)
+        os.chown(os_home, account.pw_uid, web_gid)
+        os.chmod(os_home, 0o710)
         for folder, mode in (("public_html", 0o2750), ("app", 0o700), ("logs", 0o700), ("tmp", 0o700)):
-            path = os.path.join(home, folder)
+            path = os.path.join(os_home, folder)
             os.mkdir(path, mode)
             os.chown(path, account.pw_uid, web_gid if folder == "public_html" else account.pw_gid)
             os.chmod(path, mode)
-        return {"ok": True, "username": username, "home": home, "status": "created"}
+        configure_file_manager_permissions(username, account)
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": home, "status": "created"}
     except Exception:
         if user_created:
             try:

@@ -61,7 +61,7 @@ class DomainManagementController extends Controller
             'username' => $user->username,
             'subdomain' => $data['subdomain'],
             'root_domain' => $data['root_domain'],
-            'document_root' => rtrim(config('hosting.user_root'), '/').'/'.$user->username.'/public_html/'.$data['subdomain'],
+            'document_root' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html/'.$data['subdomain'],
             'status' => 'pending',
             'ssl_status' => 'unavailable',
         ]));
