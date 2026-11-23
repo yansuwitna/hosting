@@ -55,6 +55,7 @@ class DomainManagementController extends Controller
             'subdomain' => ['required', 'string', 'min:3', 'max:63', 'regex:/^(?!-)[a-z0-9-]+(?<!-)$/'],
             'root_domain' => ['required', 'string', Rule::in(config('hosting.root_domains', []))],
             'document_root' => ['nullable', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
+            'runtime' => ['required', Rule::in(['php', 'node'])],
         ]);
         $user = $request->user('portal');
         $settings = $user->hostingSettings()->firstOrCreate(['username' => $user->username]);
@@ -86,21 +87,23 @@ class DomainManagementController extends Controller
 
         $provisioned = false;
         try {
-            $provisioner->request([
+            $provisionResult = $provisioner->request([
                 'action' => 'create_domain',
                 'username' => $user->username,
                 'domain_id' => $domainId,
                 'subdomain' => $data['subdomain'],
                 'root_domain' => $data['root_domain'],
                 'document_root' => $relativeDocumentRoot,
-                'runtime' => 'php',
+                'runtime' => $data['runtime'],
             ]);
             $provisioned = true;
 
-            $domain = DB::transaction(function () use ($existing, $domainId, $user, $data, $documentRoot): HostingDomain {
+            $domain = DB::transaction(function () use ($existing, $domainId, $user, $data, $documentRoot, $provisionResult): HostingDomain {
                 if ($existing) {
                     $existing->update([
                         'document_root' => $documentRoot,
+                        'runtime' => $data['runtime'],
+                        'node_port' => $provisionResult['node_port'] ?? null,
                         'status' => 'active',
                         'ssl_status' => 'unavailable',
                     ]);
@@ -113,6 +116,8 @@ class DomainManagementController extends Controller
                     'subdomain' => $data['subdomain'],
                     'root_domain' => $data['root_domain'],
                     'document_root' => $documentRoot,
+                    'runtime' => $data['runtime'],
+                    'node_port' => $provisionResult['node_port'] ?? null,
                     'status' => 'active',
                     'ssl_status' => 'unavailable',
                 ]);
@@ -160,6 +165,8 @@ class DomainManagementController extends Controller
                 'username' => $user->username,
                 'domain_id' => $resource->id,
                 'domain' => $domainName,
+                'runtime' => $resource->runtime,
+                'node_port' => $resource->node_port,
             ]);
             $resource->delete();
             HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dihapus', 'deskripsi' => 'Subdomain '.$domainName.' dihapus; file website dan database tetap disimpan.']);

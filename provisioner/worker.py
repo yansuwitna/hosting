@@ -999,6 +999,150 @@ def change_hosting_database_password(payload):
     return {"ok": True, "database_username": database_username, "status": "password_changed"}
 
 
+def validate_github_repository_payload(payload):
+    username = validate_os_username(payload)
+    repository_url = payload.get("repository_url")
+    if not isinstance(repository_url, str):
+        raise ProvisioningError("GitHub repository URL is invalid")
+    match = re.fullmatch(
+        r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:\.git)?/?",
+        repository_url,
+        re.IGNORECASE,
+    )
+    if not match or match.group(2) in {".", ".."}:
+        raise ProvisioningError("only public GitHub HTTPS repositories are supported")
+    repository_url = f"https://github.com/{match.group(1)}/{match.group(2).removesuffix('.git')}.git"
+
+    branch = payload.get("branch")
+    if (not isinstance(branch, str) or len(branch) > 100
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", branch)
+            or ".." in branch or "//" in branch or branch.endswith("/") or "@{" in branch):
+        raise ProvisioningError("Git branch is invalid")
+    run(["/usr/bin/git", "check-ref-format", "--branch", branch])
+
+    relative_root = payload.get("document_root")
+    if (not isinstance(relative_root, str) or len(relative_root) > 180
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+        raise ProvisioningError("repository folder must be inside public_html")
+    return username, repository_url, branch, relative_root
+
+
+def run_as_hosting_user(username, args, timeout=300):
+    account = pwd.getpwnam(username)
+    environment = {
+        "HOME": account.pw_dir,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    result = subprocess.run(
+        ["/usr/sbin/runuser", "-u", username, "--", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=environment,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        suffix = f": {detail[-1200:]}" if detail else ""
+        raise ProvisioningError(f"git operation failed{suffix}")
+    return result.stdout.strip()
+
+
+def github_repository_paths(username, relative_root):
+    try:
+        account = pwd.getpwnam(username)
+        private_group = grp.getgrnam(username)
+    except KeyError as error:
+        raise ProvisioningError("hosting Linux account does not exist") from error
+    public_html = public_html_path(username)
+    if (account.pw_dir != os_home_path(username) or account.pw_shell != "/usr/sbin/nologin"
+            or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
+            or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
+        raise ProvisioningError("hosting public directory is missing or unsafe")
+
+    current_path = public_html
+    segments = relative_root.split("/")
+    web_gid = grp.getgrnam("www-data").gr_gid
+    for segment in segments[:-1]:
+        current_path = os.path.join(current_path, segment)
+        if os.path.islink(current_path):
+            raise ProvisioningError("repository path cannot contain symbolic links")
+        if os.path.lexists(current_path):
+            if not os.path.isdir(current_path) or os.stat(current_path).st_uid != account.pw_uid:
+                raise ProvisioningError("repository parent folder is not owned by this user")
+        else:
+            os.mkdir(current_path, 0o2750)
+            os.chown(current_path, account.pw_uid, web_gid)
+            os.chmod(current_path, 0o2750)
+        run(["/usr/bin/setfacl", "-m", "u:www-data:--x", current_path])
+
+    target = os.path.join(public_html, *segments)
+    if os.path.commonpath([public_html, target]) != public_html:
+        raise ProvisioningError("repository path escapes public_html")
+    return account, public_html, target
+
+
+def apply_github_web_permissions(username, account, target):
+    run(["/usr/bin/setfacl", "-R", "-m", "u:hosting-panel:rwX,u:www-data:rX", target])
+    run(["/usr/bin/find", target, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-X", "{}", "+"])
+
+
+def github_clone(payload):
+    username, repository_url, branch, relative_root = validate_github_repository_payload(payload)
+    account, _public_html, target = github_repository_paths(username, relative_root)
+    target_preexisting = os.path.lexists(target)
+    if target_preexisting:
+        if (os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid
+                or next(os.scandir(target), None) is not None):
+            raise ProvisioningError("repository target must be a new or empty folder owned by this user")
+    try:
+        run_as_hosting_user(username, [
+            "/usr/bin/git", "-c", "core.symlinks=false", "clone", "--depth", "1",
+            "--single-branch", "--branch", branch, repository_url, target,
+        ])
+        run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
+        apply_github_web_permissions(username, account, target)
+    except Exception:
+        if os.path.isdir(target) and not os.path.islink(target) and os.stat(target).st_uid == account.pw_uid:
+            if target_preexisting:
+                for name in os.listdir(target):
+                    path = os.path.join(target, name)
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+            else:
+                shutil.rmtree(target, ignore_errors=True)
+        raise
+    return {"ok": True, "repository_url": repository_url, "branch": branch, "document_root": relative_root, "status": "cloned"}
+
+
+def github_pull(payload):
+    username, repository_url, branch, relative_root = validate_github_repository_payload(payload)
+    account, _public_html, target = github_repository_paths(username, relative_root)
+    if os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid:
+        raise ProvisioningError("repository folder is missing or unsafe")
+    top_level = run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "rev-parse", "--show-toplevel"])
+    if os.path.realpath(top_level) != os.path.realpath(target):
+        raise ProvisioningError("target folder is not the repository root")
+    remote = run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "remote", "get-url", "origin"])
+    if remote.removesuffix(".git").rstrip("/").lower() != repository_url.removesuffix(".git").rstrip("/").lower():
+        raise ProvisioningError("repository remote does not match the saved GitHub repository")
+    run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
+    run_as_hosting_user(username, [
+        "/usr/bin/git", "-C", target, "-c", "core.symlinks=false", "pull", "--ff-only", "origin", branch,
+    ])
+    apply_github_web_permissions(username, account, target)
+    return {"ok": True, "repository_url": repository_url, "branch": branch, "document_root": relative_root, "status": "pulled"}
+
+
 def remove_managed_config(path, expected_target=None):
     if not os.path.lexists(path):
         return False
@@ -1185,6 +1329,10 @@ def process_connection(conn):
         result = delete_hosting_database(payload)
     elif action == "change_database_password":
         result = change_hosting_database_password(payload)
+    elif action == "github_clone":
+        result = github_clone(payload)
+    elif action == "github_pull":
+        result = github_pull(payload)
     elif action == "delete_user":
         result = delete_hosting_user(payload)
     else:
