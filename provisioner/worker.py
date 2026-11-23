@@ -69,8 +69,8 @@ def run(args, *, input_text=None):
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
     )
     if result.returncode != 0:
-        detail = result.stderr.strip().splitlines()
-        suffix = f": {detail[-1][:240]}" if detail else ""
+        detail = result.stderr.strip()
+        suffix = f": {detail[-1500:]}" if detail else ""
         raise ProvisioningError(f"system operation failed ({os.path.basename(args[0])}){suffix}")
     return result.stdout.strip()
 

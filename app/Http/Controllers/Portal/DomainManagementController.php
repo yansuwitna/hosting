@@ -71,6 +71,11 @@ class DomainManagementController extends Controller
             return back()->withErrors(['subdomain' => 'Subdomain tersebut sudah digunakan.']);
         }
 
+        if ($existing) {
+            $existing->delete();
+            $existing = null;
+        }
+
         $domainId = $existing?->id;
         if ($domainId === null) {
             do {
