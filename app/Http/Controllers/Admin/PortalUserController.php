@@ -8,6 +8,7 @@ use App\Models\HostingActivity;
 use App\Models\HostingSettings;
 use App\Models\HostingDomain;
 use App\Models\HostingDatabase;
+use App\Models\HostingDatabaseAccount;
 use App\Services\HostingProvisioner;
 use App\Services\TenantFileService;
 use Illuminate\Http\JsonResponse;
@@ -87,17 +88,15 @@ class PortalUserController extends Controller
             'password.confirmed' => 'Konfirmasi password tidak cocok.',
         ]);
 
-        $databaseName = strtolower($data['username']).'_main';
-        $databaseUsername = 'h'.substr(hash('sha256', $data['username']), 0, 10).'_main';
+        $databaseUsername = 'h'.substr(hash('sha256', $data['username']), 0, 10);
         $databasePassword = bin2hex(random_bytes(32));
 
         // The model's hashed cast stores only a bcrypt/Argon2 hash.
-        DB::transaction(function () use ($data, $databaseName, $databaseUsername, $databasePassword): void {
+        DB::transaction(function () use ($data, $databaseUsername, $databasePassword): void {
                 $user = PortalUser::query()->create($data);
                 HostingSettings::query()->create(['username' => $user->username]);
-                HostingDatabase::query()->create([
+                HostingDatabaseAccount::query()->create([
                     'username' => $user->username,
-                    'database_name' => $databaseName,
                     'database_username' => $databaseUsername,
                     'database_password' => $databasePassword,
                 ]);
@@ -112,7 +111,6 @@ class PortalUserController extends Controller
             $provisioner->request([
                 'action' => 'create_user',
                 'username' => $data['username'],
-                'database_name' => $databaseName,
                 'database_username' => $databaseUsername,
                 'database_password' => $databasePassword,
             ]);
@@ -163,6 +161,7 @@ class PortalUserController extends Controller
                 'database_name' => $database->database_name,
                 'database_username' => $database->database_username,
             ])->values()->all();
+        $databaseAccount = HostingDatabaseAccount::query()->where('username', $user->username)->value('database_username');
         $domains = $user->domains()->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
 
         try {
@@ -170,6 +169,7 @@ class PortalUserController extends Controller
                 'action' => 'delete_user',
                 'username' => $user->username,
                 'databases' => $databases,
+                'database_account' => $databaseAccount,
                 'domains' => $domains,
             ]);
         } catch (\Throwable $exception) {
