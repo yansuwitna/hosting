@@ -13,7 +13,7 @@ const links = [
     { label: 'Dashboard', href: '/akun', icon: LayoutDashboard },
     { label: 'Domain & Subdomain', href: '/akun/domains', icon: Globe },
     { label: 'Database', href: '/akun/databases', icon: Database },
-    { label: 'phpMyAdmin', href: '/akun/phpmyadmin/open', icon: Network },
+    { label: 'phpMyAdmin', href: '/akun/phpmyadmin/open', icon: Network, external: true },
     { label: 'File Manager', href: '/akun/files', icon: FileText },
     { label: 'GitHub', href: '/akun/github', icon: GitBranch },
     { label: 'Web Terminal', href: '/akun/terminal', icon: Terminal },

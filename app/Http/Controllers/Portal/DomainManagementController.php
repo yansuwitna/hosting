@@ -55,7 +55,7 @@ class DomainManagementController extends Controller
             'subdomain' => ['required', 'string', 'min:3', 'max:63', 'regex:/^(?!-)[a-z0-9-]+(?<!-)$/'],
             'root_domain' => ['required', 'string', Rule::in(config('hosting.root_domains', []))],
             'document_root' => ['nullable', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
-            'runtime' => ['required', Rule::in(['php', 'node'])],
+            'runtime' => ['required', Rule::in(['php', 'static'])],
         ]);
         $user = $request->user('portal');
         $settings = $user->hostingSettings()->firstOrCreate(['username' => $user->username]);

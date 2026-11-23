@@ -44,9 +44,9 @@ class FileManagerController extends Controller
 
     public function write(Request $request, TenantFileService $files): RedirectResponse
     {
-        $data = $request->validate(['path' => ['required', 'string', 'max:1024'], 'contents' => ['required', 'string', 'max:1000000']]);
+        $data = $request->validate(['path' => ['required', 'string', 'max:1024'], 'contents' => ['present', 'nullable', 'string', 'max:1000000']]);
         $user = $request->user('portal');
-        $files->write($user->username, $data['path'], $data['contents']);
+        $files->write($user->username, $data['path'], (string) ($data['contents'] ?? ''));
         $this->activity($user->username, 'file_diedit', 'File '.$data['path'].' diperbarui.');
         return back()->with('status', 'File berhasil disimpan.');
     }
@@ -75,7 +75,7 @@ class FileManagerController extends Controller
         $data = $request->validate(['path' => ['nullable', 'string', 'max:1024'], 'file' => ['required', 'file', 'max:20480']]);
         $user = $request->user('portal');
         $name = basename($data['file']->getClientOriginalName());
-        $files->write($user->username, trim(($data['path'] ?? '').'/'.$name, '/'), $data['file']->get());
+        $files->upload($user->username, trim(($data['path'] ?? '').'/'.$name, '/'), $data['file']);
         $this->activity($user->username, 'file_diunggah', 'File '.$name.' diunggah.');
         return back()->with('status', 'File berhasil diunggah.');
     }

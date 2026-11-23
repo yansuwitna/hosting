@@ -12,23 +12,21 @@ if (!is_string($token) || !preg_match('/^[a-f0-9]{64}$/', $token)) {
     exit('Token SSO tidak valid atau sudah kedaluwarsa. Silakan buka kembali dari panel.');
 }
 
+$panelHost = (string) ($_SERVER['HOSTING_PANEL_HOST'] ?? 'tkj-smkn1abang.my.id');
+$panelOrigin = rtrim((string) ($_SERVER['HOSTING_PANEL_ORIGIN'] ?? 'http://127.0.0.1:8000'), '/');
+
 $payload = json_encode(['token' => $token], JSON_THROW_ON_ERROR);
 $context = stream_context_create([
     'http' => [
         'method' => 'POST',
-        'header' => "Content-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\n",
+        'header' => "Host: {$panelHost}\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\n",
         'content' => $payload,
         'timeout' => 8,
         'ignore_errors' => true,
     ],
-    'ssl' => [
-        'verify_peer' => true,
-        'verify_peer_name' => true,
-        'allow_self_signed' => false,
-    ],
 ]);
 
-$response = @file_get_contents('https://php.tkj-smkn1abang.my.id/api/phpmyadmin/sso/consume', false, $context);
+$response = @file_get_contents($panelOrigin . '/api/phpmyadmin/sso/consume', false, $context);
 $statusLine = $http_response_header[0] ?? '';
 $credentials = is_string($response) ? json_decode($response, true) : null;
 if (!preg_match('/\s2\d\d\s/', $statusLine) || !is_array($credentials)
@@ -37,12 +35,12 @@ if (!preg_match('/\s2\d\d\s/', $statusLine) || !is_array($credentials)
     exit('Login SSO gagal. Silakan kembali ke panel dan coba lagi.');
 }
 
-$sessionName = 'HostingPanelSSO';
+$sessionName = 'HostingPanelPmaSSO';
 session_name($sessionName);
 session_set_cookie_params([
     'lifetime' => 0,
     'path' => '/',
-    'domain' => '.tkj-smkn1abang.my.id',
+    'domain' => '',
     'secure' => true,
     'httponly' => true,
     'samesite' => 'Lax',
@@ -57,5 +55,5 @@ $_SESSION['PMA_single_signon_password'] = $credentials['password'];
 $_SESSION['PMA_single_signon_host'] = is_string($credentials['host'] ?? null) ? $credentials['host'] : 'localhost';
 session_write_close();
 
-header('Location: /index.php', true, 303);
+header('Location: /index.php?server=2', true, 303);
 exit;

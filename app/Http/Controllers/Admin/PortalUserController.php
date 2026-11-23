@@ -118,6 +118,7 @@ class PortalUserController extends Controller
         } catch (\Throwable $exception) {
             report($exception);
             HostingActivity::query()->where('username', $data['username'])->delete();
+            HostingDatabaseAccount::query()->where('username', $data['username'])->delete();
             HostingSettings::query()->where('username', $data['username'])->delete();
             PortalUser::query()->whereKey($data['username'])->delete();
             return back()->withErrors(['username' => 'Akun sistem operasi gagal dibuat. Data akun portal dibatalkan. '.$exception->getMessage()]);

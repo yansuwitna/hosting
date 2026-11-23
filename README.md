@@ -42,12 +42,16 @@ Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi
 
 ## Status fitur
 
-- Login panel, pembatasan login, dashboard, dan penggantian kata sandi.
-- Admin dapat membuat akun panel. Jika worker tersedia, pembuatan user Linux, direktori akun, dan database langsung dijalankan; kredensial awal ditampilkan sekali dan akun wajib mengganti kata sandi panel saat masuk pertama kali.
-- Pengguna dapat melihat status website, runtime, document root, serta nama dan username database pada halaman “Website saya”.
-- Worker menyiapkan virtual host Nginx untuk situs statis/PHP dan pool PHP-FPM per akun. Situs publik baru berfungsi setelah wildcard Tunnel diarahkan ke Nginx dan file website diunggah.
-- File manager, runtime Node.js, dan terminal belum dihubungkan.
-- Jangan memberi proses web Laravel akses root. Worker hanya menerima operasi yang diizinkan melalui Unix socket.
+- Autentikasi admin (`/admin`) & portal pengguna (`/akun`), pembatasan login, dashboard, profil, dan penggantian kata sandi.
+- Manajemen pengguna oleh admin lengkap dengan provisioning user Linux terisolasi (`/home/<user>/public_html`), ACL File Manager, dan akun MariaDB.
+- Manajemen domain/subdomain (runtime **PHP-FPM terisolasi** & **Statis**), cek ketersediaan, serta ubah folder document root.
+- Manajemen database MariaDB (buat/hapus database, ganti password) dan **phpMyAdmin Dual-Login** (bisa **Login Manual** dengan username/password di `db.<domain>` maupun **Panel SSO** via sesi terpisah `Server 2`).
+- **File Manager** terisolasi (browse, edit teks hingga 1 MB, unggah file streaming hingga 20 MB, unduh, rename, copy/move, hapus, dengan proteksi path traversal & symlink).
+- **Integrasi GitHub** untuk clone dan `git pull --ff-only` repository publik ke folder website menggunakan `runuser` dengan `core.symlinks=false`.
+- Runtime Node.js dan terminal web belum diaktifkan.
+- Jangan memberi proses web Laravel akses root. Worker (`provisioner/worker.py`) hanya menerima operasi tervalidasi melalui Unix socket dengan pemeriksaan `SO_PEERCRED`.
+
+Untuk langkah deployment lengkap di VPS/LXC baru (termasuk Nginx & phpMyAdmin Dual-Login), ikuti [panduan-instalasi.md](panduan-instalasi.md).
 
 ## Worker provisioning Linux
 

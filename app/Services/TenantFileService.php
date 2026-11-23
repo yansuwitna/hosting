@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Http\UploadedFile;
 use RuntimeException;
 
 class TenantFileService
@@ -105,12 +106,65 @@ class TenantFileService
 
     public function write(string $username, string $path, string $contents): void
     {
-        if (strlen($contents) > 1_000_000) throw new RuntimeException('Batas ukuran file adalah 1 MB.');
+        if (strlen($contents) > 1_000_000) throw new RuntimeException('Batas ukuran edit file adalah 1 MB.');
         $file = $this->resolve($username, $path, true);
         $parent = dirname($file);
         if (! is_dir($parent) || ! is_writable($parent)) throw new RuntimeException('Direktori tidak dapat ditulis.');
         if (file_exists($file) && ! is_file($file)) throw new RuntimeException('Path bukan file biasa.');
-        file_put_contents($file, $contents, LOCK_EX);
+        if (file_put_contents($file, $contents, LOCK_EX) === false) {
+            throw new RuntimeException('File gagal disimpan.');
+        }
+        chmod($file, 0660);
+    }
+
+    public function upload(string $username, string $path, UploadedFile $uploadedFile, int $maxBytes = 20_971_520): void
+    {
+        $size = $uploadedFile->getSize();
+        if ($size === false || $size > $maxBytes) {
+            throw new RuntimeException('Ukuran file melebihi batas unggah 20 MB.');
+        }
+
+        $file = $this->resolve($username, $path, true);
+        $parent = dirname($file);
+        if (! is_dir($parent) || ! is_writable($parent)) {
+            throw new RuntimeException('Direktori tujuan tidak dapat ditulis.');
+        }
+        if (file_exists($file) && ! is_file($file)) {
+            throw new RuntimeException('Path tujuan bukan file biasa.');
+        }
+
+        $sourcePath = $uploadedFile->getRealPath();
+        if ($sourcePath === false || ! is_readable($sourcePath)) {
+            throw new RuntimeException('File unggahan sementara tidak dapat dibaca.');
+        }
+
+        $source = fopen($sourcePath, 'rb');
+        $target = fopen($file, 'wb');
+        if ($source === false || $target === false) {
+            if (is_resource($source)) fclose($source);
+            if (is_resource($target)) fclose($target);
+            throw new RuntimeException('File unggahan gagal dibuka untuk ditulis.');
+        }
+
+        try {
+            if (! flock($target, LOCK_EX)) {
+                throw new RuntimeException('Gagal mengunci file tujuan.');
+            }
+            $copied = stream_copy_to_stream($source, $target, $maxBytes + 1);
+            if ($copied === false || $copied > $maxBytes) {
+                throw new RuntimeException('Ukuran file melebihi batas unggah 20 MB.');
+            }
+            fflush($target);
+            flock($target, LOCK_UN);
+        } catch (\Throwable $exception) {
+            fclose($source);
+            fclose($target);
+            @unlink($file);
+            throw $exception;
+        }
+
+        fclose($source);
+        fclose($target);
         chmod($file, 0660);
     }
 
@@ -124,14 +178,20 @@ class TenantFileService
     {
         if ($newName === '' || $newName === '.' || $newName === '..' || str_contains($newName, '/') || str_contains($newName, '\\')) throw new RuntimeException('Nama baru tidak valid.');
         $source = $this->resolve($username, $path);
-        $target = $this->resolve($username, trim(dirname($path).'/'.$newName, './'), true);
+        $parent = dirname(str_replace('\\', '/', trim($path, '/')));
+        $relativeTarget = ($parent === '.' || $parent === '') ? $newName : $parent.'/'.$newName;
+        $target = $this->resolve($username, $relativeTarget, true);
+        if (file_exists($target)) throw new RuntimeException('Nama tujuan sudah digunakan.');
         if (! rename($source, $target)) throw new RuntimeException('Gagal mengganti nama.');
     }
 
     public function delete(string $username, string $path): void
     {
         $target = $this->resolve($username, $path);
-        if ($target === $this->root($username)) throw new RuntimeException('Document root tidak dapat dihapus.');
+        $realRoot = realpath($this->root($username));
+        if ($target === $this->root($username) || ($realRoot !== false && $target === $realRoot)) {
+            throw new RuntimeException('Document root tidak dapat dihapus.');
+        }
         if (is_dir($target)) {
             $this->removeDirectory($target);
         } elseif (! unlink($target)) {

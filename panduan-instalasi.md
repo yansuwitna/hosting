@@ -2,7 +2,7 @@
 
 Panduan ini memasang fondasi panel pada **Ubuntu 24.04 LXC di Proxmox**. Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 
-> Panel dan worker provisioning masih dalam tahap awal. Worker saat ini membuat user Linux, direktori, database, Nginx virtual host, dan pool PHP-FPM. phpMyAdmin dapat dipasang terpisah dengan panduan di bawah, tetapi belum terintegrasi ke panel. File manager, Node.js hosting, dan terminal web belum tersedia. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
+> Panel dan worker provisioning sudah mendukung pembuatan user Linux, direktori akun, manajemen domain/subdomain (PHP & statis), manajemen database MariaDB, **File Manager**, **Deploy GitHub**, dan **phpMyAdmin Dual-Login (Login Manual + Panel SSO)**. Runtime Node.js dan terminal web masih dalam pengembangan. LXC juga berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
 
 ## 1. Prasyarat
 
@@ -99,22 +99,27 @@ Atur paling sedikit nilai berikut:
 ```dotenv
 APP_ENV=production
 APP_DEBUG=false
-APP_URL=https://panel.tkj-smkn1abang.my.id
+APP_URL=https://tkj-smkn1abang.my.id
 APP_LOCALE=id
 
 HOSTING_DOMAIN=tkj-smkn1abang.my.id
+HOSTING_ROOT_DOMAINS=tkj-smkn1abang.my.id
+HOSTING_ROOT=/srv/hosting
+HOSTING_PUBLIC_ROOT=/home
+PHPMYADMIN_URL=https://db.tkj-smkn1abang.my.id
 PROVISIONER_SOCKET=/run/hosting-provisioner.sock
 
-DB_CONNECTION=mariadb
+DB_CONNECTION=mysql
 DB_HOST=127.0.0.1
 DB_PORT=3306
 DB_DATABASE=hosting_panel
 DB_USERNAME=hosting_panel
-DB_PASSWORD=123456
+DB_PASSWORD=GANTI_DENGAN_PASSWORD_KUAT
 
 SESSION_DRIVER=file
 SESSION_ENCRYPT=true
 SESSION_SECURE_COOKIE=true
+SESSION_DOMAIN=.tkj-smkn1abang.my.id
 CACHE_STORE=file
 QUEUE_CONNECTION=sync
 ```
@@ -195,17 +200,25 @@ php_admin_value[post_max_size] = 20M
 
 Jangan masukkan user panel ke grup `www-data`. Socket FPM dapat dimiliki oleh `hosting-panel` dan memakai grup `www-data` agar Nginx dapat mengaksesnya.
 
-## 9. Siapkan Nginx untuk panel
+## 9. Siapkan Nginx untuk panel & default catch-all
 
-Buat `/etc/nginx/sites-available/hosting-panel.conf`:
+Pertama, pasang catch-all `default_server` pada port **`127.0.0.1:8000`** (harus sama dengan port Nginx & Cloudflared, **jangan** memakai port lain seperti `8080`) agar subdomain yang tidak terdaftar langsung mengembalikan `404` dan tidak jatuh ke vhost lain seperti phpMyAdmin:
+
+```sh
+install -o root -g root -m 0644 /root/app/provisioner/hosting-default.conf \
+  /etc/nginx/conf.d/hosting-default.conf
+```
+
+Selanjutnya buat `/etc/nginx/sites-available/hosting-panel.conf` (ganti `DOMAIN_ANDA` dengan domain VPS Anda):
 
 ```nginx
 server {
     listen 127.0.0.1:8000;
-    server_name panel.tkj-smkn1abang.my.id;
+    server_name DOMAIN_ANDA panel.DOMAIN_ANDA;
     root /var/www/hosting-panel/public;
     index index.php;
     server_tokens off;
+    autoindex off;
 
     location / {
         try_files $uri $uri/ /index.php?$query_string;
@@ -216,10 +229,15 @@ server {
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         fastcgi_param HTTP_PROXY "";
+        # WAJIB diarahkan ke pool khusus hosting-panel, BUKAN pool user tenant!
         fastcgi_pass unix:/run/php/php8.3-fpm-hosting-panel.sock;
     }
 
     location ~ /\.(?!well-known).* {
+        deny all;
+    }
+
+    location ~* \.(?:bak|conf|dist|env|ini|log|sh|sql|swp)$ {
         deny all;
     }
 }
@@ -228,40 +246,80 @@ server {
 Aktifkan site dan periksa konfigurasi:
 
 ```sh
-ln -s /etc/nginx/sites-available/hosting-panel.conf \
+ln -sfn /etc/nginx/sites-available/hosting-panel.conf \
   /etc/nginx/sites-enabled/hosting-panel.conf
 php-fpm8.3 -t
 nginx -t
 systemctl reload php8.3-fpm nginx
 ```
 
-Skrip instalasi sudah menambahkan default virtual host lokal pada `127.0.0.1:8000` yang mengembalikan 404 jika hostname tidak cocok.
+> **Penting:** Pastikan `fastcgi_pass` pada vhost panel **selalu** menunjuk ke `unix:/run/php/php8.3-fpm-hosting-panel.sock`. Jika salah menunjuk ke socket milik user tenant, panel akan menghasilkan error `404 Primary script unknown` dan panggilan ke worker provisioning ditolak karena UID tidak cocok dengan `PROVISIONER_ALLOWED_UID`.
 
-## 10. Pasang phpMyAdmin
+## 10. Pasang phpMyAdmin (Dual-Login: Manual + Panel SSO)
 
-Bagian ini menerbitkan phpMyAdmin di `https://db.tkj-smkn1abang.my.id` melalui Nginx dan Cloudflare Tunnel. Lindungi hostname ini dengan **Cloudflare Access** dan izinkan hanya akun administrator sebelum mengaktifkan DNS/route. Jangan membuka phpMyAdmin tanpa autentikasi Access ke internet.
+Bagian ini menerbitkan phpMyAdmin di `https://db.DOMAIN_ANDA` melalui Nginx dan Cloudflare Tunnel dengan **dua mode login yang berjalan berdampingan tanpa saling mengganggu**:
 
-Pasang paket:
+- **Server 1 (`Login Manual` — default):** Memakai `auth_type = 'cookie'`. Saat seseorang membuka `https://db.DOMAIN_ANDA` secara langsung, phpMyAdmin menampilkan form login **username & password** MariaDB standar (tidak me-redirect ke panel).
+- **Server 2 (`Panel SSO`):** Memakai `auth_type = 'signon'` dengan sesi terpisah (`HostingPanelPmaSSO`). Ketika pengguna menekan menu **phpMyAdmin** di sidebar panel, browser langsung membuka tab baru ke `/akun/phpmyadmin/open`, membuat token sekali pakai (60 detik), lalu masuk otomatis ke `/index.php?server=2`.
+- **Pembatasan Pembuatan & Penghapusan Database:** `hosting-sso.php` menonaktifkan form buat/hapus database di UI phpMyAdmin (`ShowCreateDb = false`, `AllowUserDropDatabase = false`, `UserprefsDisallow = ['ShowCreateDb']`), dan di sisi MariaDB setiap user hosting hanya memiliki `USAGE` secara global sehingga `CREATE DATABASE` ditolak di level database (pembuatan/penghapusan database wajib lewat menu **Database** di panel agar kuota tetap sinkron). Semua operasi lain di dalam database (tabel, CRUD data, SQL, import/export, view, trigger, routine) tetap berjalan penuh.
+
+### 10.1 Pasang paket phpMyAdmin
 
 ```sh
 apt update
 apt install -y phpmyadmin
 ```
 
-Saat dialog paket muncul, jangan pilih Apache sebagai web server karena situs akan dilayani Nginx. Konfigurasi database phpMyAdmin melalui `dbconfig-common` boleh diaktifkan; ini hanya menyiapkan penyimpanan internal phpMyAdmin. Login database tetap menggunakan user MariaDB masing-masing, bukan user internal tersebut.
+Saat dialog paket muncul, jangan pilih Apache sebagai web server karena situs akan dilayani Nginx. Konfigurasi database internal phpMyAdmin melalui `dbconfig-common` boleh diaktifkan.
 
-Buat `/etc/nginx/sites-available/phpmyadmin.conf`:
+### 10.2 Pasang konfigurasi Dual-Login & skrip Sign-On
+
+Salin kedua file bawaan dari repository proyek:
+
+```sh
+install -o root -g root -m 0644 \
+  /root/app/provisioner/phpmyadmin-hosting-sso.conf.php \
+  /etc/phpmyadmin/conf.d/hosting-sso.php
+
+install -o root -g root -m 0644 \
+  /root/app/provisioner/phpmyadmin-hosting-signon.php \
+  /usr/share/phpmyadmin/hosting-signon.php
+```
+
+Kedua file PHP tersebut membaca parameter domain dari Nginx (`fastcgi_param`), sehingga **tidak perlu mengubah kode PHP** saat berpindah ke VPS atau domain lain.
+
+### 10.3 Pasang Virtual Host Nginx phpMyAdmin
+
+Salin template dari repository dan sesuaikan `DOMAIN_ANDA` (misalnya `tkj-smkn1abang.my.id`):
+
+```sh
+cp /root/app/provisioner/phpmyadmin.conf /etc/nginx/sites-available/db.DOMAIN_ANDA.conf
+sed -i 's/tkj-smkn1abang\.my\.id/DOMAIN_ANDA/g' /etc/nginx/sites-available/db.DOMAIN_ANDA.conf
+```
+
+Isi konfigurasi `/etc/nginx/sites-available/db.DOMAIN_ANDA.conf`:
 
 ```nginx
 server {
     listen 127.0.0.1:8000;
-    server_name db.tkj-smkn1abang.my.id;
+    server_name db.DOMAIN_ANDA;
     root /usr/share/phpmyadmin;
     index index.php;
     server_tokens off;
 
     location ^~ /setup {
         deny all;
+    }
+
+    location = /hosting-signon.php {
+        access_log off;
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_param HOSTING_PANEL_HOST "DOMAIN_ANDA";
+        fastcgi_param HOSTING_PANEL_ORIGIN "http://127.0.0.1:8000";
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
     }
 
     location / {
@@ -273,6 +331,8 @@ server {
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         fastcgi_param HTTP_PROXY "";
+        fastcgi_param HOSTING_PANEL_URL "https://DOMAIN_ANDA";
+        fastcgi_param PHPMYADMIN_BASE_URL "https://db.DOMAIN_ANDA";
         fastcgi_pass unix:/run/php/php8.3-fpm.sock;
     }
 
@@ -282,17 +342,26 @@ server {
 }
 ```
 
-Aktifkan dan periksa konfigurasinya:
+Aktifkan site dan verifikasi kedua mode login:
 
 ```sh
-ln -s /etc/nginx/sites-available/phpmyadmin.conf \
-  /etc/nginx/sites-enabled/phpmyadmin.conf
+ln -sfn /etc/nginx/sites-available/db.DOMAIN_ANDA.conf \
+  /etc/nginx/sites-enabled/db.DOMAIN_ANDA.conf
 nginx -t
 systemctl reload nginx
-curl -i -H 'Host: db.tkj-smkn1abang.my.id' http://127.0.0.1:8000/
+
+# 1. Akses langsung HARUS HTTP 200 (form login username & password)
+curl -i -H 'Host: db.DOMAIN_ANDA' http://127.0.0.1:8000/ | head -n 15
+
+# 2. Server 2 tanpa sesi SSO HARUS HTTP 302 ke halaman phpMyAdmin di panel
+curl -i -H 'Host: db.DOMAIN_ANDA' 'http://127.0.0.1:8000/index.php?server=2' | grep -iE '^(HTTP/|Location:)'
+
+# 3. Endpoint sign-on dengan token dummy HARUS HTTP 401 (membuktikan koneksi internal ke API panel berjalan)
+curl -i -H 'Host: db.DOMAIN_ANDA' \
+  'http://127.0.0.1:8000/hosting-signon.php?token=0000000000000000000000000000000000000000000000000000000000000000' | head -n 10
 ```
 
-Pastikan ingress wildcard Tunnel `*.tkj-smkn1abang.my.id` meneruskan request ke `http://127.0.0.1:8000` dan DNS hostname `db` diarahkan ke Tunnel. Jika memakai rule ingress khusus hostname, letakkan sebelum rule wildcard. Verifikasi login di `https://db.tkj-smkn1abang.my.id` setelah Access aktif. Gunakan user MariaDB yang hanya memiliki hak pada database terkait; jangan gunakan akun root untuk penggunaan rutin.
+Pastikan ingress wildcard Tunnel `*.DOMAIN_ANDA` meneruskan request ke `http://127.0.0.1:8000` dan `.env` panel sudah mengatur `PHPMYADMIN_URL=https://db.DOMAIN_ANDA`. Gunakan user MariaDB milik database masing-masing untuk login manual; jangan gunakan akun `root` MariaDB untuk penggunaan rutin.
 
 ## 11. Pasang worker provisioning
 
@@ -409,24 +478,41 @@ Pastikan status tunnel **Healthy** pada **Cloudflare Dashboard → Networking �
 
 Cloudflare Tunnel membuat koneksi keluar dari LXC; origin Nginx tidak perlu dibuka langsung ke internet. Lihat [panduan tunnel lokal Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/) dan [aturan ingress](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/).
 
-## 13. Pemeriksaan awal
+## 13. Pemeriksaan awal & perawatan pembaruan
 
 Periksa layanan dan origin lokal:
 
 ```sh
-systemctl status mariadb nginx php8.3-fpm hosting-provisioner
-curl -i -H 'Host: panel.tkj-smkn1abang.my.id' http://127.0.0.1:8000/up
+systemctl status mariadb nginx php8.3-fpm hosting-provisioner cloudflared
+curl -i -H 'Host: DOMAIN_ANDA' http://127.0.0.1:8000/up
+curl -i -H 'Host: tidakada.DOMAIN_ANDA' http://127.0.0.1:8000/ | head -n 5
 ```
 
-Setelah DNS/Tunnel aktif, buka `https://panel.tkj-smkn1abang.my.id/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan. Kredensial panel dan database akun ditampilkan sekali; salin dan sampaikan melalui kanal aman.
+Setelah DNS/Tunnel aktif, buka `https://DOMAIN_ANDA/login`. Masuk dengan admin yang dibuat sebelumnya, lalu buat satu akun percobaan dan uji:
+1. Pembuatan subdomain (PHP / Statis) dan ubah document root.
+2. Pembuatan database MariaDB, buka phpMyAdmin via **SSO** maupun **Login Manual** di `https://db.DOMAIN_ANDA`.
+3. Unggah/edit file di **File Manager** dan clone repo publik di menu **GitHub**.
+
+### Checklist penting saat memperbarui kode di VPS
+1. **Sinkronkan worker provisioning setiap kali `provisioner/worker.py` berubah:**
+   ```sh
+   install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+   systemctl restart hosting-provisioner
+   ```
+2. **Jalankan `php artisan` sebagai user `hosting-panel`**, bukan `root`, agar file di `storage/framework/cache` dan `storage/logs` tidak terkunci permission-nya:
+   ```sh
+   sudo -u hosting-panel php artisan optimize:clear
+   ```
+   Jika telanjur menjalankan command sebagai `root`, pulihkan kepemilikan:
+   ```sh
+   chown -R hosting-panel:hosting-panel /root/app/storage /root/app/bootstrap/cache
+   ```
 
 ## 14. Fitur yang belum tersedia
 
-- File manager untuk unggah dan mengelola file website.
 - Runtime dan pengelolaan proses Node.js.
-- Integrasi phpMyAdmin dan rotasi kredensial database dari panel.
-- Terminal web.
-- Kuota disk per akun dan pembagian CPU/RAM per akun. CPU/RAM hanya dibatasi bersama pada tingkat LXC.
+- Terminal web (Web SSH).
+- Kuota disk per akun dan pembagian CPU/RAM per akun (CPU/RAM saat ini dibatasi bersama pada tingkat LXC/VPS).
 - Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
 
 Jangan membuka pendaftaran umum atau terminal web sebelum fitur isolasi dan pembatasan tersebut selesai ditinjau.
