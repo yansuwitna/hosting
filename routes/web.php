@@ -13,6 +13,7 @@ use App\Http\Controllers\Portal\FileManagerController;
 use App\Http\Controllers\Portal\HostingToolsController;
 use App\Http\Controllers\Portal\ProfileController;
 use App\Http\Controllers\PublicApiController;
+use App\Http\Controllers\PhpMyAdminSsoController;
 use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
 
@@ -27,6 +28,7 @@ Route::prefix('api/public')->name('api.public.')->group(function () {
 
 Route::get('/login', [PortalSessionController::class, 'create'])->name('login');
 Route::post('/login', [PortalSessionController::class, 'store'])->middleware('throttle:portal-login')->name('login.store');
+Route::post('/api/phpmyadmin/sso/consume', [PhpMyAdminSsoController::class, 'consume'])->middleware('throttle:30,1')->name('phpmyadmin.sso.consume');
 
 Route::get('/forgot-password', fn () => Inertia::render('Auth/ForgotPassword'))->name('password.request');
 
@@ -35,9 +37,10 @@ Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function
     Route::get('/', AdminDashboardController::class)->name('dashboard');
     Route::get('/users', [PortalUserController::class, 'index'])->name('users.index');
     Route::post('/users', [PortalUserController::class, 'store'])->name('users.store');
+    Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
+    Route::get('/users/{username}', [PortalUserController::class, 'show'])->where('username', '[A-Za-z0-9_.-]+')->name('users.show');
     Route::put('/users/{username}', [PortalUserController::class, 'update'])->where('username', '[A-Za-z0-9_.-]+')->name('users.update');
     Route::delete('/users/{username}', [PortalUserController::class, 'destroy'])->where('username', '[A-Za-z0-9_.-]+')->name('users.destroy');
-    Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
     Route::get('/appearance', [SiteAppearanceController::class, 'edit'])->name('appearance.edit');
     Route::post('/appearance', [SiteAppearanceController::class, 'update'])->name('appearance.update');
 });
@@ -55,6 +58,8 @@ Route::middleware('auth:portal')->group(function () {
         Route::delete('/databases/{database}', [DatabaseManagementController::class, 'destroy'])->whereNumber('database')->name('databases.destroy');
         Route::put('/databases/{database}/password', [DatabaseManagementController::class, 'changePassword'])->whereNumber('database')->name('databases.password');
         Route::get('/phpmyadmin', [HostingToolsController::class, 'phpMyAdmin'])->name('phpmyadmin');
+        Route::get('/phpmyadmin/open', [HostingToolsController::class, 'launchDefaultPhpMyAdmin'])->name('phpmyadmin.open');
+        Route::get('/phpmyadmin/sso/{database}', [HostingToolsController::class, 'launchPhpMyAdmin'])->whereNumber('database')->name('phpmyadmin.sso');
         Route::get('/files', [FileManagerController::class, 'index'])->name('files');
         Route::get('/files/read', [FileManagerController::class, 'read'])->name('files.read');
         Route::put('/files/write', [FileManagerController::class, 'write'])->name('files.write');

@@ -25,6 +25,7 @@ class DatabaseManagementController extends Controller
             'user' => $user->only('username', 'nama', 'email', 'status'),
             'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'username', 'database_name', 'database_username', 'created_at']),
             'databaseQuota' => $user->hostingSettings?->database_quota ?? 0,
+            'databasePrefix' => strtolower($user->username).'_',
             'pmaUrl' => config('hosting.phpmyadmin_url'),
         ]);
     }
@@ -42,9 +43,9 @@ class DatabaseManagementController extends Controller
             return back()->withErrors(['database_name' => 'Kuota database Anda sudah penuh.']);
         }
 
-        $slug = strtolower(Str::limit($data['database_name'], 30, ''));
-        $prefix = 'hp'.substr(hash('sha256', $user->username), 0, 8).'_';
-        $databaseName = substr($prefix.$slug, 0, 64);
+        $prefix = strtolower($user->username).'_';
+        $slug = strtolower(substr($data['database_name'], 0, max(1, 64 - strlen($prefix))));
+        $databaseName = $prefix.$slug;
         $databaseUser = 'h'.substr(hash('sha256', $user->username), 0, 10).'_'.Str::lower(Str::random(5));
 
         if (HostingDatabase::query()->where('database_name', $databaseName)->exists()) {
@@ -80,7 +81,10 @@ class DatabaseManagementController extends Controller
     public function destroy(Request $request, int $database, HostingProvisioner $provisioner): RedirectResponse
     {
         $user = $request->user('portal');
-        $record = HostingDatabase::query()->where('username', $user->username)->findOrFail($database);
+        $record = HostingDatabase::query()->where('username', $user->username)->find($database);
+        if (! $record) {
+            return back()->with('status', 'Database tersebut sudah tidak tercatat pada akun ini. Daftar telah diperbarui.');
+        }
 
         try {
             $provisioner->request(['action' => 'delete_database', 'username' => $user->username, 'database_name' => $record->database_name, 'database_username' => $record->database_username]);

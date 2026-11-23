@@ -37,8 +37,13 @@ class DomainManagementController extends Controller
             'root_domain' => ['required', 'string', Rule::in(config('hosting.root_domains', []))],
         ]);
 
+        $username = $request->user('portal')->username;
         $taken = HostingDomain::query()->where('subdomain', $data['subdomain'])
-            ->where('root_domain', $data['root_domain'])->exists();
+            ->where('root_domain', $data['root_domain'])
+            ->where(function ($query) use ($username): void {
+                $query->where('username', '!=', $username)
+                    ->orWhereNotIn('status', ['failed', 'suspended']);
+            })->exists();
 
         return response()->json(['available' => ! $taken]);
     }
@@ -48,7 +53,7 @@ class DomainManagementController extends Controller
         $data = $request->validate([
             'subdomain' => ['required', 'string', 'min:3', 'max:63', 'regex:/^(?!-)[a-z0-9-]+(?<!-)$/'],
             'root_domain' => ['required', 'string', Rule::in(config('hosting.root_domains', []))],
-            'runtime' => ['required', Rule::in(['php', 'static'])],
+            'document_root' => ['nullable', 'string', 'max:180', 'regex:/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/'],
         ]);
         $user = $request->user('portal');
         $settings = $user->hostingSettings()->firstOrCreate(['username' => $user->username]);
@@ -57,14 +62,34 @@ class DomainManagementController extends Controller
             return back()->withErrors(['subdomain' => 'Kuota domain Anda sudah penuh.']);
         }
 
-        $domain = DB::transaction(fn () => HostingDomain::query()->create([
-            'username' => $user->username,
-            'subdomain' => $data['subdomain'],
-            'root_domain' => $data['root_domain'],
-            'document_root' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html/'.$data['subdomain'],
-            'status' => 'pending',
-            'ssl_status' => 'unavailable',
-        ]));
+        $relativeDocumentRoot = trim($data['document_root'] ?: $data['subdomain'], '/');
+        $documentRoot = rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html/'.$relativeDocumentRoot;
+        $existing = HostingDomain::query()->where('subdomain', $data['subdomain'])
+            ->where('root_domain', $data['root_domain'])->first();
+
+        if ($existing && ($existing->username !== $user->username || ! in_array($existing->status, ['failed', 'suspended'], true))) {
+            return back()->withErrors(['subdomain' => 'Subdomain tersebut sudah digunakan.']);
+        }
+
+        $domain = DB::transaction(function () use ($existing, $user, $data, $documentRoot): HostingDomain {
+            if ($existing) {
+                $existing->update([
+                    'document_root' => $documentRoot,
+                    'status' => 'pending',
+                    'ssl_status' => 'unavailable',
+                ]);
+                return $existing->refresh();
+            }
+
+            return HostingDomain::query()->create([
+                'username' => $user->username,
+                'subdomain' => $data['subdomain'],
+                'root_domain' => $data['root_domain'],
+                'document_root' => $documentRoot,
+                'status' => 'pending',
+                'ssl_status' => 'unavailable',
+            ]);
+        });
 
         try {
             $provisioner->request([
@@ -73,7 +98,8 @@ class DomainManagementController extends Controller
                 'domain_id' => $domain->id,
                 'subdomain' => $domain->subdomain,
                 'root_domain' => $domain->root_domain,
-                'runtime' => $data['runtime'],
+                'document_root' => $relativeDocumentRoot,
+                'runtime' => 'php',
             ]);
             $domain->update(['status' => 'active']);
             HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dibuat', 'deskripsi' => 'Subdomain '.$domain->subdomain.'.'.$domain->root_domain.' berhasil dibuat.']);
@@ -83,7 +109,7 @@ class DomainManagementController extends Controller
             $domain->update(['status' => 'failed']);
             report($exception);
 
-            return back()->withErrors(['subdomain' => 'Provisioning subdomain gagal. Periksa status worker sebelum mencoba kembali.']);
+            return back()->withErrors(['subdomain' => 'Provisioning subdomain gagal: '.$exception->getMessage()]);
         }
     }
 
@@ -94,10 +120,11 @@ class DomainManagementController extends Controller
 
         try {
             $provisioner->request(['action' => 'delete_domain', 'username' => $user->username, 'domain_id' => $resource->id]);
-            $resource->update(['status' => 'suspended']);
-            HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dinonaktifkan', 'deskripsi' => 'Konfigurasi web untuk domain '.$resource->subdomain.' dinonaktifkan.']);
+            $domainName = $resource->subdomain.'.'.$resource->root_domain;
+            $resource->delete();
+            HostingActivity::query()->create(['username' => $user->username, 'aktivitas' => 'domain_dihapus', 'deskripsi' => 'Subdomain '.$domainName.' dihapus; file website dan database tetap disimpan.']);
 
-            return back()->with('status', 'Domain dinonaktifkan. File website tetap disimpan.');
+            return back()->with('status', 'Subdomain dihapus. File website dan database tetap disimpan.');
         } catch (Throwable $exception) {
             report($exception);
 

@@ -1,7 +1,7 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
-import { Bell, ChevronRight, Cloud, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, Palette, Users, X } from '@lucide/vue';
+import { Bell, Cloud, LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Palette, Sun, Users, X } from '@lucide/vue';
 
 defineProps({ title: { type: String, required: true }, subtitle: { type: String, default: '' }, admin: { type: Object, default: () => ({}) } });
 
@@ -9,8 +9,11 @@ const page = usePage();
 const collapsed = ref(false);
 const mobileOpen = ref(false);
 const noticeVisible = ref(true);
+const dark = ref(false);
 const isUsersPage = computed(() => page.url.startsWith('/admin/users'));
 const logout = () => router.post('/admin/logout');
+function setTheme(value) { dark.value = value; document.documentElement.classList.toggle('dark', value); localStorage.setItem('hosting-theme', value ? 'dark' : 'light'); }
+onMounted(() => setTheme(localStorage.getItem('hosting-theme') === 'dark'));
 </script>
 
 <template>
@@ -66,9 +69,10 @@ const logout = () => router.post('/admin/logout');
                 <div class="flex min-w-0 items-center gap-3">
                     <button class="rounded-xl border border-slate-200 p-2 text-slate-500 hover:bg-slate-50 lg:hidden dark:border-slate-700 dark:hover:bg-slate-800" aria-label="Buka navigasi" @click="mobileOpen = true"><Menu :size="18" /></button>
                     <button class="hidden rounded-xl p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 lg:block dark:hover:bg-slate-800 dark:hover:text-white" :aria-label="collapsed ? 'Lebarkan sidebar' : 'Ciutkan sidebar'" @click="collapsed = !collapsed"><PanelLeftOpen v-if="collapsed" :size="18" /><PanelLeftClose v-else :size="18" /></button>
-                    <div class="min-w-0"><div class="mb-1 flex items-center gap-1.5 text-[10px] font-medium text-slate-400"><span>Workspace</span><ChevronRight :size="12" /><span class="truncate text-slate-500 dark:text-slate-300">{{ title }}</span></div><h1 class="truncate text-base font-semibold tracking-tight text-slate-900 dark:text-white sm:text-lg">{{ title }}</h1></div>
+                    <h1 class="truncate text-base font-semibold tracking-tight text-slate-900 dark:text-white sm:text-lg">{{ title }}</h1>
                 </div>
                 <div class="flex items-center gap-2 sm:gap-4">
+                    <button class="grid h-10 w-10 place-items-center rounded-xl text-slate-500 transition hover:bg-slate-100 dark:hover:bg-slate-800" :aria-label="dark ? 'Gunakan mode terang' : 'Gunakan mode gelap'" :title="dark ? 'Mode terang' : 'Mode gelap'" @click="setTheme(!dark)"><Sun v-if="dark" :size="18"/><Moon v-else :size="18"/></button>
                     <button class="relative grid h-10 w-10 place-items-center rounded-xl text-slate-500 transition hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Notifikasi"><Bell :size="18" :stroke-width="1.8"/><span class="absolute right-2.5 top-2.5 h-1.5 w-1.5 rounded-full bg-indigo-500 ring-2 ring-white dark:ring-slate-900"/></button>
                     <span class="hidden h-8 w-px bg-slate-200 sm:block dark:bg-slate-700"/>
                     <div class="hidden items-center gap-3 sm:flex"><span class="text-right"><span class="block text-xs font-semibold text-slate-800 dark:text-slate-100">{{ admin?.nama || 'Administrator' }}</span><span class="block text-[10px] text-slate-400">Administrator</span></span><span class="grid h-9 w-9 place-items-center rounded-xl bg-indigo-100 text-xs font-bold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">{{ admin?.nama?.slice(0, 1)?.toUpperCase() || 'A' }}</span></div>

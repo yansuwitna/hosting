@@ -15,6 +15,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trustProxies(at: '*');
+        $middleware->validateCsrfTokens(except: ['api/phpmyadmin/sso/consume']);
         $middleware->redirectGuestsTo(fn (Request $request): string => route('login'));
         $middleware->web(append: [HandleInertiaRequests::class]);
         $middleware->alias(['password.changed' => RequirePasswordChange::class]);

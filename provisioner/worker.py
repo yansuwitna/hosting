@@ -17,10 +17,11 @@ import sys
 SOCKET_PATH = os.environ.get("PROVISIONER_SOCKET", "/run/hosting-provisioner.sock")
 HOSTING_ROOT = os.environ.get("HOSTING_ROOT", "/srv/hosting")
 PUBLIC_ROOT = os.environ.get("HOSTING_PUBLIC_ROOT", "/home")
+HOSTING_ENV_FILE = os.environ.get("HOSTING_ENV_FILE", "/root/app/.env")
 ALLOWED_UID = int(os.environ.get("PROVISIONER_ALLOWED_UID", "-1"))
 MAX_REQUEST = 16_384
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
-SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])$")
+SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 RESERVED_USERS = {"root", "www-data", "nobody", "mysql", "postgres", "daemon", "bin", "sys", "sync"}
 HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "tkj-smkn1abang.my.id").lower()
@@ -29,6 +30,31 @@ PHP_FPM_VERSION = os.environ.get("PHP_FPM_VERSION", "8.3")
 
 class ProvisioningError(Exception):
     pass
+
+
+def hosting_root_domains():
+    configured = os.environ.get("HOSTING_ROOT_DOMAINS")
+    if configured is None:
+        try:
+            if os.path.islink(HOSTING_ENV_FILE):
+                raise ProvisioningError("hosting environment file cannot be a symbolic link")
+            with open(HOSTING_ENV_FILE, encoding="utf-8") as environment_file:
+                for line in environment_file:
+                    key, separator, value = line.partition("=")
+                    if separator and key.strip() == "HOSTING_ROOT_DOMAINS":
+                        configured = value.strip().strip("\"'")
+                        break
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise ProvisioningError("hosting root domains could not be read from the application environment") from error
+    if not configured:
+        configured = HOSTING_DOMAIN
+    return {
+        domain.strip().lower()
+        for domain in configured.split(",")
+        if domain.strip()
+    }
 
 
 def run(args, *, input_text=None):
@@ -384,6 +410,12 @@ def validate_os_username(payload):
 
 def create_hosting_user(payload):
     username = validate_os_username(payload)
+    database_payload = {
+        "username": username,
+        "database_name": payload.get("database_name"),
+        "database_username": payload.get("database_username"),
+        "database_password": payload.get("database_password"),
+    }
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
     os_home = os_home_path(username)
@@ -422,7 +454,8 @@ def create_hosting_user(payload):
             os.mkdir(public_html_path(username), 0o2750)
             os.chown(public_html_path(username), existing_account.pw_uid, grp.getgrnam("www-data").gr_gid)
         configure_file_manager_permissions(username, existing_account)
-        return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "status": "already-created"}
+        database_result = create_hosting_database(database_payload)
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "database_name": database_result["database_name"], "database_username": database_result["database_username"], "status": "already-created"}
 
     os.makedirs(HOSTING_ROOT, mode=0o711, exist_ok=True)
     if os.path.islink(HOSTING_ROOT):
@@ -452,7 +485,8 @@ def create_hosting_user(payload):
             os.chown(path, account.pw_uid, web_gid if folder == "public_html" else account.pw_gid)
             os.chmod(path, mode)
         configure_file_manager_permissions(username, account)
-        return {"ok": True, "username": username, "home": os_home, "hosting_root": home, "status": "created"}
+        database_result = create_hosting_database(database_payload)
+        return {"ok": True, "username": username, "home": os_home, "hosting_root": home, "database_name": database_result["database_name"], "database_username": database_result["database_username"], "status": "created"}
     except Exception:
         if user_created:
             try:
@@ -466,10 +500,242 @@ def create_hosting_user(payload):
         raise
 
 
+def hosting_php_pool_paths(username):
+    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
+    fpm_socket = f"/run/php/php{PHP_FPM_VERSION}-fpm-{username}.sock"
+    return pool_file, fpm_socket
+
+
+def create_user_php_pool(username, account):
+    pool_file, fpm_socket = hosting_php_pool_paths(username)
+    if os.path.lexists(pool_file):
+        if os.path.islink(pool_file) or not os.path.isfile(pool_file):
+            raise ProvisioningError("PHP-FPM pool path is not a regular file")
+        return pool_file, fpm_socket, False
+
+    home = os_home_path(username)
+    pool = f"""[hosting_{username}]
+user = {username}
+group = {username}
+listen = {fpm_socket}
+listen.owner = {username}
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 2
+pm.process_idle_timeout = 10s
+pm.max_requests = 500
+clear_env = yes
+security.limit_extensions = .php
+php_admin_flag[display_errors] = off
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 96M
+php_admin_value[max_execution_time] = 60
+php_admin_value[upload_max_filesize] = 16M
+php_admin_value[post_max_size] = 20M
+php_admin_value[error_log] = {home}/logs/php-error.log
+php_admin_value[open_basedir] = {home}:/usr/share/php
+php_admin_value[session.save_path] = {home}/tmp
+php_admin_value[upload_tmp_dir] = {home}/tmp
+php_admin_value[sys_temp_dir] = {home}/tmp
+"""
+    write_config(pool_file, pool)
+    return pool_file, fpm_socket, True
+
+
+def validate_domain_payload(payload):
+    username = validate_os_username(payload)
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    subdomain = payload.get("subdomain")
+    if not isinstance(subdomain, str) or not SUBDOMAIN_RE.fullmatch(subdomain):
+        raise ProvisioningError("invalid subdomain")
+    root_domain = payload.get("root_domain")
+    if not isinstance(root_domain, str) or root_domain.lower() not in hosting_root_domains():
+        raise ProvisioningError("root domain is not configured for hosting")
+    if not DOMAIN_RE.fullmatch(root_domain.lower()):
+        raise ProvisioningError("invalid root domain")
+    relative_root = payload.get("document_root", subdomain)
+    if (not isinstance(relative_root, str) or len(relative_root) > 180
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+        raise ProvisioningError("invalid document root")
+    runtime = payload.get("runtime")
+    if runtime not in {"static", "php"}:
+        raise ProvisioningError("invalid runtime")
+    return username, domain_id, subdomain, root_domain.lower(), relative_root, runtime
+
+
+def create_domain(payload):
+    username, domain_id, subdomain, root_domain, relative_root, runtime = validate_domain_payload(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+
+    try:
+        account = pwd.getpwnam(username)
+        private_group = grp.getgrnam(username)
+    except KeyError as error:
+        raise ProvisioningError("hosting Linux account does not exist") from error
+    home = os_home_path(username)
+    hosting_home = hosting_home_path(username)
+    public_html = public_html_path(username)
+    if (account.pw_dir != home or account.pw_shell != "/usr/sbin/nologin"
+            or account.pw_gid != private_group.gr_gid):
+        raise ProvisioningError("Linux account is not a managed hosting user")
+    for directory in (home, public_html, hosting_home):
+        if os.path.islink(directory) or not os.path.isdir(directory) or os.stat(directory).st_uid != account.pw_uid:
+            raise ProvisioningError("hosting directory is missing or unsafe")
+
+    domain = f"{subdomain}.{root_domain}"
+    document_root = os.path.join(public_html, *relative_root.split("/"))
+    created_directories = []
+    current_path = public_html
+    web_gid = grp.getgrnam("www-data").gr_gid
+    try:
+        for segment in relative_root.split("/"):
+            current_path = os.path.join(current_path, segment)
+            if os.path.islink(current_path):
+                raise ProvisioningError("document root cannot contain symbolic links")
+            if os.path.lexists(current_path):
+                if not os.path.isdir(current_path) or os.stat(current_path).st_uid != account.pw_uid:
+                    raise ProvisioningError("document root already exists and is not owned by this user")
+            else:
+                os.mkdir(current_path, 0o2750)
+                os.chown(current_path, account.pw_uid, web_gid)
+                os.chmod(current_path, 0o2750)
+                created_directories.append(current_path)
+        if created_directories:
+            configure_file_manager_permissions(username, account)
+    except Exception:
+        for path in reversed(created_directories):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        raise
+
+    nginx_available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
+    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"
+    if os.path.lexists(nginx_available) or os.path.lexists(nginx_enabled):
+        for path in reversed(created_directories):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        raise ProvisioningError("domain configuration already exists")
+
+    pool_file = None
+    fpm_socket = None
+    pool_created = False
+    config_created = False
+    enabled_created = False
+    if runtime == "php":
+        pool_file, fpm_socket, pool_created = create_user_php_pool(username, account)
+
+    if runtime == "php":
+        php_location = f"""
+    location ~ \\.php$ {{
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY \"\";
+        fastcgi_pass unix:{fpm_socket};
+    }}
+"""
+        index = "index.php index.html"
+        route_fallback = "try_files $uri $uri/ /index.php?$query_string;"
+    else:
+        php_location = """
+    location ~* \\.php(?:$|/) {
+        return 404;
+    }
+"""
+        index = "index.html"
+        route_fallback = "try_files $uri $uri/ =404;"
+
+    vhost = f"""server {{
+    listen 127.0.0.1:8000;
+    server_name {domain};
+    root {document_root};
+    index {index};
+    server_tokens off;
+    autoindex off;
+
+    location / {{
+        {route_fallback}
+    }}
+
+    location ~ /\\.(?!well-known).* {{
+        deny all;
+    }}
+
+    location ~* \\.(?:bak|conf|dist|env|ini|log|sh|sql|swp)$ {{
+        deny all;
+    }}
+{php_location}}}
+"""
+
+    try:
+        write_config(nginx_available, vhost)
+        config_created = True
+        os.symlink(nginx_available, nginx_enabled)
+        enabled_created = True
+        if pool_created:
+            run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+        run(["/usr/sbin/nginx", "-t"])
+        if pool_created:
+            run(["/usr/bin/systemctl", "reload", f"php{PHP_FPM_VERSION}-fpm"])
+        run(["/usr/bin/systemctl", "reload", "nginx"])
+    except Exception:
+        if enabled_created:
+            try:
+                os.unlink(nginx_enabled)
+            except FileNotFoundError:
+                pass
+        if config_created:
+            try:
+                os.unlink(nginx_available)
+            except FileNotFoundError:
+                pass
+        if pool_created and pool_file:
+            try:
+                os.unlink(pool_file)
+            except FileNotFoundError:
+                pass
+        for path in reversed(created_directories):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        raise
+
+    return {
+        "ok": True,
+        "domain_id": domain_id,
+        "username": username,
+        "domain": domain,
+        "document_root": document_root,
+        "runtime": runtime,
+        "status": "active",
+    }
+
+
+def delete_domain(payload):
+    username = validate_os_username(payload)
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    changed = remove_managed_domain_config(username, domain_id)
+    if changed:
+        run(["/usr/sbin/nginx", "-t"])
+        run(["/usr/bin/systemctl", "reload", "nginx"])
+    return {"ok": True, "username": username, "domain_id": domain_id, "status": "disabled"}
+
+
 def validate_user_databases(username, databases):
     if not isinstance(databases, list) or len(databases) > 100:
         raise ProvisioningError("invalid database cleanup list")
-    database_prefix = "hp" + hashlib.sha256(username.encode()).hexdigest()[:8] + "_"
+    database_prefixes = (username.lower() + "_", "hp" + hashlib.sha256(username.encode()).hexdigest()[:8] + "_")
     user_prefix = "h" + hashlib.sha256(username.encode()).hexdigest()[:10] + "_"
     validated = []
     seen_names = set()
@@ -479,8 +745,8 @@ def validate_user_databases(username, databases):
             raise ProvisioningError("invalid database cleanup entry")
         name = item.get("database_name")
         db_user = item.get("database_username")
-        if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{2,63}", name)
-                or not name.startswith(database_prefix)):
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,63}", name)
+                or not name.startswith(database_prefixes)):
             raise ProvisioningError("database name does not belong to this hosting user")
         if (not isinstance(db_user, str) or not re.fullmatch(r"[a-z][a-z0-9_]{2,31}", db_user)
                 or not db_user.startswith(user_prefix)):
@@ -491,6 +757,71 @@ def validate_user_databases(username, databases):
         seen_users.add(db_user)
         validated.append((name, db_user))
     return validated
+
+
+def validate_database_payload(payload):
+    username = validate_os_username(payload)
+    database_name = payload.get("database_name")
+    database_username = payload.get("database_username")
+    database_prefixes = (username.lower() + "_", "hp" + hashlib.sha256(username.encode()).hexdigest()[:8] + "_")
+    user_prefix = "h" + hashlib.sha256(username.encode()).hexdigest()[:10] + "_"
+    if (not isinstance(database_name, str)
+            or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,63}", database_name)
+            or not database_name.startswith(database_prefixes)):
+        raise ProvisioningError("database name does not belong to this hosting user")
+    if (not isinstance(database_username, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{2,31}", database_username)
+            or not database_username.startswith(user_prefix)):
+        raise ProvisioningError("database username does not belong to this hosting user")
+    return database_name, database_username
+
+
+def create_hosting_database(payload):
+    database_name, database_username = validate_database_payload(payload)
+    password = payload.get("database_password")
+    if not isinstance(password, str) or len(password) < 12 or len(password) > 256 or "\x00" in password:
+        raise ProvisioningError("database password is invalid")
+    quoted_name = f"`{database_name}`"
+    quoted_user = sql_string(database_username)
+    database_created = False
+    user_created = False
+    try:
+        database_sql(f"CREATE DATABASE {quoted_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n")
+        database_created = True
+        database_sql(f"CREATE USER {quoted_user}@'localhost' IDENTIFIED BY {sql_string(password)};\n")
+        user_created = True
+        database_sql(f"GRANT ALL PRIVILEGES ON {quoted_name}.* TO {quoted_user}@'localhost';\nFLUSH PRIVILEGES;\n")
+    except Exception:
+        try:
+            if user_created:
+                database_sql(f"DROP USER IF EXISTS {quoted_user}@'localhost';\n")
+            if database_created:
+                database_sql(f"DROP DATABASE IF EXISTS {quoted_name};\n")
+        except Exception:
+            pass
+        raise
+    return {"ok": True, "database_name": database_name, "database_username": database_username}
+
+
+def delete_hosting_database(payload):
+    database_name, database_username = validate_database_payload(payload)
+    database_sql(
+        f"DROP USER IF EXISTS {sql_string(database_username)}@'localhost';\n"
+        f"DROP DATABASE IF EXISTS `{database_name}`;\n"
+    )
+    return {"ok": True, "database_name": database_name, "status": "deleted"}
+
+
+def change_hosting_database_password(payload):
+    _database_name, database_username = validate_database_payload(payload)
+    password = payload.get("database_password")
+    if not isinstance(password, str) or len(password) < 12 or len(password) > 256 or "\x00" in password:
+        raise ProvisioningError("database password is invalid")
+    database_sql(
+        f"ALTER USER {sql_string(database_username)}@'localhost' IDENTIFIED BY {sql_string(password)};\n"
+        "FLUSH PRIVILEGES;\n"
+    )
+    return {"ok": True, "database_username": database_username, "status": "password_changed"}
 
 
 def remove_managed_config(path, expected_target=None):
@@ -507,9 +838,44 @@ def remove_managed_config(path, expected_target=None):
     return True
 
 
+def remove_managed_domain_config(username, domain_id):
+    available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
+    enabled = f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"
+    if os.path.isfile(available) and not os.path.islink(available):
+        try:
+            with open(available, encoding="utf-8") as config_file:
+                contents = config_file.read()
+        except OSError as error:
+            raise ProvisioningError("could not inspect managed domain configuration") from error
+        root_prefix = public_html_path(username) + "/"
+        root_lines = [line.strip()[5:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("root ")]
+        if len(root_lines) != 1 or not root_lines[0].startswith(root_prefix):
+            raise ProvisioningError("domain configuration does not belong to this user")
+        relative_root = root_lines[0][len(root_prefix):]
+        if (len(relative_root) > 180
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+            raise ProvisioningError("domain configuration has an invalid document root")
+    changed = remove_managed_config(enabled, available)
+    return remove_managed_config(available) or changed
+
+
+def validate_domain_ids(domain_ids):
+    if not isinstance(domain_ids, list) or len(domain_ids) > 100:
+        raise ProvisioningError("invalid domain cleanup list")
+    result = []
+    seen = set()
+    for domain_id in domain_ids:
+        if type(domain_id) is not int or domain_id < 1 or domain_id in seen:
+            raise ProvisioningError("invalid domain cleanup entry")
+        seen.add(domain_id)
+        result.append(domain_id)
+    return result
+
+
 def delete_hosting_user(payload):
     username = validate_os_username(payload)
     databases = validate_user_databases(username, payload.get("databases", []))
+    domain_ids = validate_domain_ids(payload.get("domains", []))
     if os.geteuid() != 0:
         raise ProvisioningError("provisioner must run with its configured system privileges")
 
@@ -547,6 +913,8 @@ def delete_hosting_user(payload):
     pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
     nginx_changed = remove_managed_config(nginx_enabled, nginx_available)
     nginx_changed = remove_managed_config(nginx_available) or nginx_changed
+    for domain_id in domain_ids:
+        nginx_changed = remove_managed_domain_config(username, domain_id) or nginx_changed
     pool_changed = remove_managed_config(pool_file)
 
     if nginx_changed:
@@ -603,6 +971,16 @@ def process_connection(conn):
         result = create_account(payload)
     elif action == "create_user":
         result = create_hosting_user(payload)
+    elif action == "create_domain":
+        result = create_domain(payload)
+    elif action == "delete_domain":
+        result = delete_domain(payload)
+    elif action == "create_database":
+        result = create_hosting_database(payload)
+    elif action == "delete_database":
+        result = delete_hosting_database(payload)
+    elif action == "change_database_password":
+        result = change_hosting_database_password(payload)
     elif action == "delete_user":
         result = delete_hosting_user(payload)
     else:

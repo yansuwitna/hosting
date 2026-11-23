@@ -6,7 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\PortalUser;
 use App\Models\HostingActivity;
 use App\Models\HostingSettings;
+use App\Models\HostingDomain;
+use App\Models\HostingDatabase;
 use App\Services\HostingProvisioner;
+use App\Services\TenantFileService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -55,6 +58,22 @@ class PortalUserController extends Controller
         ]);
     }
 
+    public function show(Request $request, string $username, TenantFileService $files): Response
+    {
+        $user = PortalUser::query()->whereKey($username)->firstOrFail();
+        $settings = $user->hostingSettings;
+
+        return Inertia::render('Admin/Users/Show', [
+            'admin' => $request->user('admin')->only('username', 'nama', 'email'),
+            'user' => $user->only('username', 'nama', 'email', 'status', 'created_at'),
+            'settings' => $settings?->only('disk_quota', 'disk_used', 'database_quota', 'domain_quota', 'status'),
+            'fileCount' => $files->countFiles($user->username),
+            'domains' => HostingDomain::query()->where('username', $user->username)->latest()->get(['id', 'subdomain', 'root_domain', 'document_root', 'status', 'ssl_status', 'created_at']),
+            'databases' => HostingDatabase::query()->where('username', $user->username)->latest()->get(['id', 'database_name', 'database_username', 'created_at']),
+            'activities' => $user->activities()->latest('created_at')->paginate(25)->withQueryString(),
+        ]);
+    }
+
     public function store(Request $request, HostingProvisioner $provisioner): RedirectResponse
     {
         $data = $request->validate([
@@ -68,10 +87,20 @@ class PortalUserController extends Controller
             'password.confirmed' => 'Konfirmasi password tidak cocok.',
         ]);
 
+        $databaseName = strtolower($data['username']).'_main';
+        $databaseUsername = 'h'.substr(hash('sha256', $data['username']), 0, 10).'_main';
+        $databasePassword = bin2hex(random_bytes(32));
+
         // The model's hashed cast stores only a bcrypt/Argon2 hash.
-        DB::transaction(function () use ($data): void {
+        DB::transaction(function () use ($data, $databaseName, $databaseUsername, $databasePassword): void {
                 $user = PortalUser::query()->create($data);
                 HostingSettings::query()->create(['username' => $user->username]);
+                HostingDatabase::query()->create([
+                    'username' => $user->username,
+                    'database_name' => $databaseName,
+                    'database_username' => $databaseUsername,
+                    'database_password' => $databasePassword,
+                ]);
                 HostingActivity::query()->create([
                     'username' => $user->username,
                     'aktivitas' => 'akun_dibuat',
@@ -80,7 +109,13 @@ class PortalUserController extends Controller
         });
 
         try {
-            $provisioner->request(['action' => 'create_user', 'username' => $data['username']]);
+            $provisioner->request([
+                'action' => 'create_user',
+                'username' => $data['username'],
+                'database_name' => $databaseName,
+                'database_username' => $databaseUsername,
+                'database_password' => $databasePassword,
+            ]);
         } catch (\Throwable $exception) {
             report($exception);
             HostingActivity::query()->where('username', $data['username'])->delete();
@@ -128,12 +163,14 @@ class PortalUserController extends Controller
                 'database_name' => $database->database_name,
                 'database_username' => $database->database_username,
             ])->values()->all();
+        $domains = $user->domains()->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
 
         try {
             $provisioner->request([
                 'action' => 'delete_user',
                 'username' => $user->username,
                 'databases' => $databases,
+                'domains' => $domains,
             ]);
         } catch (\Throwable $exception) {
             report($exception);
