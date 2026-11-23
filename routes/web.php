@@ -3,6 +3,7 @@
 use App\Http\Controllers\Admin\AdminDashboardController;
 use App\Http\Controllers\Admin\AdminSessionController;
 use App\Http\Controllers\Admin\PortalUserController;
+use App\Http\Controllers\Admin\SiteAppearanceController;
 use App\Http\Controllers\Auth\PortalSessionController;
 use App\Http\Controllers\HomeController;
 use App\Http\Controllers\PortalDashboardController;
@@ -29,11 +30,6 @@ Route::post('/login', [PortalSessionController::class, 'store'])->middleware('th
 
 Route::get('/forgot-password', fn () => Inertia::render('Auth/ForgotPassword'))->name('password.request');
 
-Route::prefix('admin')->name('admin.')->group(function () {
-    Route::get('/login', [AdminSessionController::class, 'create'])->name('login');
-    Route::post('/login', [AdminSessionController::class, 'store'])->middleware('throttle:admin-login')->name('login.store');
-});
-
 Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function () {
     Route::post('/logout', [AdminSessionController::class, 'destroy'])->name('logout');
     Route::get('/', AdminDashboardController::class)->name('dashboard');
@@ -41,6 +37,8 @@ Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function
     Route::get('/users/create', [PortalUserController::class, 'create'])->name('users.create');
     Route::post('/users', [PortalUserController::class, 'store'])->name('users.store');
     Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
+    Route::get('/appearance', [SiteAppearanceController::class, 'edit'])->name('appearance.edit');
+    Route::post('/appearance', [SiteAppearanceController::class, 'update'])->name('appearance.update');
 });
 
 Route::middleware('auth:portal')->group(function () {

@@ -15,9 +15,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trustProxies(at: '*');
-        $middleware->redirectGuestsTo(fn (Request $request): string => $request->is('admin', 'admin/*')
-            ? route('admin.login')
-            : route('login'));
+        $middleware->redirectGuestsTo(fn (Request $request): string => route('login'));
         $middleware->web(append: [HandleInertiaRequests::class]);
         $middleware->alias(['password.changed' => RequirePasswordChange::class]);
     })

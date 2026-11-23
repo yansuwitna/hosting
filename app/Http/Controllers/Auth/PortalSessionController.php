@@ -13,6 +13,10 @@ class PortalSessionController extends Controller
 {
     public function create(): Response|RedirectResponse
     {
+        if (Auth::guard('admin')->check()) {
+            return redirect()->route('admin.dashboard');
+        }
+
         if (Auth::guard('portal')->check()) {
             return redirect()->route('portal.dashboard');
         }
@@ -27,19 +31,27 @@ class PortalSessionController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        if (! Auth::guard('portal')->attempt([...$credentials, 'status' => 'aktif'], $request->boolean('remember'))) {
-            return back()->withErrors(['username' => 'Username atau password tidak cocok, atau akun sedang nonaktif.'])
-                ->onlyInput('username');
+        // Admin credentials are checked first, then regular hosting users.
+        if (Auth::guard('admin')->attempt($credentials, $request->boolean('remember'))) {
+            $request->session()->regenerate();
+
+            return redirect()->route('admin.dashboard');
         }
 
-        $request->session()->regenerate();
+        if (Auth::guard('portal')->attempt([...$credentials, 'status' => 'aktif'], $request->boolean('remember'))) {
+            $request->session()->regenerate();
 
-        return redirect()->intended(route('portal.dashboard'));
+            return redirect()->route('portal.dashboard');
+        }
+
+        return back()->withErrors(['username' => 'Username atau password tidak cocok, atau akun sedang nonaktif.'])
+            ->onlyInput('username');
     }
 
     public function destroy(Request $request): RedirectResponse
     {
         Auth::guard('portal')->logout();
+        Auth::guard('admin')->logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 

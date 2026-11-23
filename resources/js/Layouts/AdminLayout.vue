@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
-import { Bell, ChevronRight, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, UserPlus, Users, X } from '@lucide/vue';
+import { Bell, ChevronRight, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, Palette, UserPlus, Users, X } from '@lucide/vue';
 
 defineProps({ title: { type: String, required: true }, subtitle: { type: String, default: '' }, admin: { type: Object, default: () => ({}) } });
 
@@ -43,6 +43,9 @@ const logout = () => router.post('/admin/logout');
                     </Link>
                     <Link href="/admin/users/create" class="group flex h-11 items-center gap-3 rounded-xl px-3 text-[13px] font-semibold transition" :class="page.url === '/admin/users/create' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'" :title="collapsed ? 'Tambah pengguna' : undefined" @click="mobileOpen = false">
                         <UserPlus :size="18" :stroke-width="1.8" class="shrink-0" /><span v-if="!collapsed">Tambah Pengguna</span>
+                    </Link>
+                    <Link href="/admin/appearance" class="group flex h-11 items-center gap-3 rounded-xl px-3 text-[13px] font-semibold transition" :class="page.url.startsWith('/admin/appearance') ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'" :title="collapsed ? 'Tampilan halaman utama' : undefined" @click="mobileOpen = false">
+                        <Palette :size="18" :stroke-width="1.8" class="shrink-0" /><span v-if="!collapsed">Tampilan Home</span>
                     </Link>
                 </nav>
             </div>
