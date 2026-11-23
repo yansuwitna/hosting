@@ -18,6 +18,7 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Gate::define('manage-hosting', fn ($user): bool => $user->role === 'admin');
-        RateLimiter::for('login', fn (Request $request) => Limit::perMinute(5)->by(strtolower($request->input('email', '')).'|'.$request->ip()));
+        RateLimiter::for('portal-login', fn (Request $request) => Limit::perMinute(5)->by(strtolower($request->input('username', '')).'|'.$request->ip()));
+        RateLimiter::for('admin-login', fn (Request $request) => Limit::perMinute(5)->by('admin|'.strtolower($request->input('username', '')).'|'.$request->ip()));
     }
 }

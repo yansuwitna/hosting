@@ -45,8 +45,9 @@ Di prompt MariaDB:
 
 ```sql
 CREATE DATABASE hosting_panel CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'hosting_panel'@'localhost' IDENTIFIED BY 'GANTI_DENGAN_KATA_SANDI_ACAK_PANJANG';
+CREATE USER 'hosting_panel'@'localhost' IDENTIFIED BY '123456';
 GRANT ALL PRIVILEGES ON hosting_panel.* TO 'hosting_panel'@'localhost';
+FLUSH PRIVILEGES;
 EXIT;
 ```
 
@@ -109,7 +110,7 @@ DB_HOST=127.0.0.1
 DB_PORT=3306
 DB_DATABASE=hosting_panel
 DB_USERNAME=hosting_panel
-DB_PASSWORD=GANTI_DENGAN_KATA_SANDI_DATABASE_PANEL
+DB_PASSWORD=123456
 
 SESSION_DRIVER=file
 SESSION_ENCRYPT=true

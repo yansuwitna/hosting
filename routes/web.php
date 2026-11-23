@@ -1,29 +1,74 @@
 <?php
 
-use App\Http\Controllers\Admin\HostingAccountController;
-use App\Http\Controllers\Auth\SessionController;
-use App\Http\Controllers\Auth\PasswordChangeController;
-use App\Http\Controllers\DashboardController;
-use App\Http\Controllers\SiteController;
+use App\Http\Controllers\Admin\AdminDashboardController;
+use App\Http\Controllers\Admin\AdminSessionController;
+use App\Http\Controllers\Admin\PortalUserController;
+use App\Http\Controllers\Auth\PortalSessionController;
+use App\Http\Controllers\HomeController;
+use App\Http\Controllers\PortalDashboardController;
+use App\Http\Controllers\Portal\DatabaseManagementController;
+use App\Http\Controllers\Portal\DomainManagementController;
+use App\Http\Controllers\Portal\FileManagerController;
+use App\Http\Controllers\Portal\HostingToolsController;
+use App\Http\Controllers\Portal\ProfileController;
+use App\Http\Controllers\PublicApiController;
 use Illuminate\Support\Facades\Route;
+use Inertia\Inertia;
 
-Route::middleware('guest')->group(function () {
-    Route::get('/login', [SessionController::class, 'create'])->name('login');
-    Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login');
+Route::get('/', HomeController::class)->name('home');
+
+Route::prefix('api/public')->name('api.public.')->group(function () {
+    Route::get('/statistics', [PublicApiController::class, 'statistics'])->name('statistics');
+    Route::get('/server-status', [PublicApiController::class, 'serverStatus'])->name('server-status');
+    Route::get('/announcements', [PublicApiController::class, 'announcements'])->name('announcements');
+    Route::get('/recent-activities', [PublicApiController::class, 'recentActivities'])->name('recent-activities');
 });
 
-Route::middleware('auth')->group(function () {
-    Route::post('/logout', [SessionController::class, 'destroy'])->name('logout');
-    Route::get('/password/change', [PasswordChangeController::class, 'create'])->name('password.change');
-    Route::put('/password/change', [PasswordChangeController::class, 'update'])->name('password.update');
+Route::get('/login', [PortalSessionController::class, 'create'])->name('login');
+Route::post('/login', [PortalSessionController::class, 'store'])->middleware('throttle:portal-login')->name('login.store');
 
-    Route::middleware('password.changed')->group(function () {
-        Route::get('/', DashboardController::class)->name('dashboard');
-        Route::get('/site', SiteController::class)->name('site');
+Route::get('/forgot-password', fn () => Inertia::render('Auth/ForgotPassword'))->name('password.request');
 
-        Route::middleware('can:manage-hosting')->prefix('admin')->name('admin.')->group(function () {
-            Route::resource('accounts', HostingAccountController::class)->except(['show', 'edit', 'update']);
-            Route::post('accounts/{account}/provision', [HostingAccountController::class, 'provision'])->name('accounts.provision');
-        });
+Route::prefix('admin')->name('admin.')->group(function () {
+    Route::get('/login', [AdminSessionController::class, 'create'])->name('login');
+    Route::post('/login', [AdminSessionController::class, 'store'])->middleware('throttle:admin-login')->name('login.store');
+});
+
+Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function () {
+    Route::post('/logout', [AdminSessionController::class, 'destroy'])->name('logout');
+    Route::get('/', AdminDashboardController::class)->name('dashboard');
+    Route::get('/users', [PortalUserController::class, 'index'])->name('users.index');
+    Route::get('/users/create', [PortalUserController::class, 'create'])->name('users.create');
+    Route::post('/users', [PortalUserController::class, 'store'])->name('users.store');
+    Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
+});
+
+Route::middleware('auth:portal')->group(function () {
+    Route::post('/logout', [PortalSessionController::class, 'destroy'])->name('portal.logout');
+    Route::get('/akun', PortalDashboardController::class)->name('portal.dashboard');
+    Route::prefix('akun')->name('portal.')->group(function () {
+        Route::get('/domains/check-availability', [DomainManagementController::class, 'checkAvailability'])->name('domains.check');
+        Route::get('/domains', [DomainManagementController::class, 'index'])->name('domains');
+        Route::post('/domains', [DomainManagementController::class, 'store'])->name('domains.store');
+        Route::delete('/domains/{domain}', [DomainManagementController::class, 'destroy'])->whereNumber('domain')->name('domains.destroy');
+        Route::get('/databases', [DatabaseManagementController::class, 'index'])->name('databases');
+        Route::post('/databases', [DatabaseManagementController::class, 'store'])->name('databases.store');
+        Route::delete('/databases/{database}', [DatabaseManagementController::class, 'destroy'])->whereNumber('database')->name('databases.destroy');
+        Route::put('/databases/{database}/password', [DatabaseManagementController::class, 'changePassword'])->whereNumber('database')->name('databases.password');
+        Route::get('/phpmyadmin', [HostingToolsController::class, 'phpMyAdmin'])->name('phpmyadmin');
+        Route::get('/files', [FileManagerController::class, 'index'])->name('files');
+        Route::get('/files/read', [FileManagerController::class, 'read'])->name('files.read');
+        Route::put('/files/write', [FileManagerController::class, 'write'])->name('files.write');
+        Route::post('/files/create-file', [FileManagerController::class, 'createFile'])->name('files.create-file');
+        Route::post('/files/create-folder', [FileManagerController::class, 'createFolder'])->name('files.create-folder');
+        Route::post('/files/upload', [FileManagerController::class, 'upload'])->name('files.upload');
+        Route::get('/files/download', [FileManagerController::class, 'download'])->name('files.download');
+        Route::post('/files/rename', [FileManagerController::class, 'rename'])->name('files.rename');
+        Route::delete('/files', [FileManagerController::class, 'delete'])->name('files.delete');
+        Route::post('/files/transfer', [FileManagerController::class, 'transfer'])->name('files.transfer');
+        Route::get('/terminal', [HostingToolsController::class, 'terminal'])->name('terminal');
+        Route::get('/profile', [ProfileController::class, 'show'])->name('profile');
+        Route::put('/profile', [ProfileController::class, 'update'])->name('profile.update');
+        Route::put('/profile/password', [ProfileController::class, 'changePassword'])->name('profile.password');
     });
 });
