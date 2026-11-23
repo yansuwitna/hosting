@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\PortalUser;
 use App\Models\HostingActivity;
 use App\Models\HostingSettings;
+use App\Services\HostingProvisioner;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -50,48 +51,89 @@ class PortalUserController extends Controller
                 'status' => $validated['status'] ?? '',
                 'sort' => $validated['sort'] ?? 'newest',
             ],
+            'showCreateModal' => $request->boolean('create'),
         ]);
     }
 
-    public function create(Request $request): Response
-    {
-        return Inertia::render('Admin/Users/Create', [
-            'admin' => $request->user('admin')->only('username', 'nama', 'email'),
-        ]);
-    }
-
-    public function store(Request $request): RedirectResponse
+    public function store(Request $request, HostingProvisioner $provisioner): RedirectResponse
     {
         $data = $request->validate([
             'nama' => ['required', 'string', 'max:100'],
-            'username' => ['required', 'string', 'max:50', 'regex:/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{2,49}$/', 'unique:tbl_pengguna,username'],
+            'username' => ['required', 'string', 'max:32', 'regex:/^[a-z_][a-z0-9_-]{2,31}$/', 'not_in:root,www-data,nobody,mysql,postgres,daemon,bin,sys,sync', 'unique:tbl_pengguna,username'],
             'email' => ['required', 'string', 'email', 'max:100', 'unique:tbl_pengguna,email'],
             'password' => ['required', 'string', 'min:8', 'confirmed'],
             'status' => ['required', Rule::in(['aktif', 'nonaktif'])],
         ], [
-            'username.regex' => 'Username harus 3–50 karakter, diawali huruf/angka/garis bawah, dan hanya berisi huruf, angka, titik, garis bawah, atau strip.',
+            'username.regex' => 'Username Linux harus 3–32 karakter, diawali huruf kecil atau garis bawah, dan hanya berisi huruf kecil, angka, garis bawah, atau strip.',
             'password.confirmed' => 'Konfirmasi password tidak cocok.',
         ]);
 
+        // Persist portal records first so a database failure cannot leave an OS account behind.
         // The model's hashed cast stores only a bcrypt/Argon2 hash.
         DB::transaction(function () use ($data): void {
-            $user = PortalUser::query()->create($data);
-            HostingSettings::query()->create(['username' => $user->username]);
+                $user = PortalUser::query()->create($data);
+                HostingSettings::query()->create(['username' => $user->username]);
+                HostingActivity::query()->create([
+                    'username' => $user->username,
+                    'aktivitas' => 'akun_dibuat',
+                    'deskripsi' => 'Akun pengguna hosting dibuat oleh administrator.',
+                ]);
+        });
+
+        try {
+            $provisioner->request(['action' => 'create_user', 'username' => $data['username']]);
+        } catch (\Throwable $exception) {
+            report($exception);
+            HostingActivity::query()->where('username', $data['username'])->delete();
+            HostingSettings::query()->where('username', $data['username'])->delete();
+            PortalUser::query()->whereKey($data['username'])->delete();
+            return back()->withErrors(['username' => 'Akun sistem operasi gagal dibuat. Data akun portal dibatalkan. Periksa worker lalu coba lagi.']);
+        }
+
+        return redirect()->route('admin.users.index')->with('status', 'Pengguna berhasil didaftarkan.');
+    }
+
+    public function update(Request $request, string $username): RedirectResponse
+    {
+        $user = PortalUser::query()->whereKey($username)->firstOrFail();
+
+        $data = $request->validate([
+            'nama' => ['required', 'string', 'max:100'],
+            'email' => ['required', 'string', 'email', 'max:100', Rule::unique('tbl_pengguna', 'email')->ignore($user->username, 'username')],
+            'password' => ['nullable', 'string', 'min:8', 'confirmed'],
+            'status' => ['required', Rule::in(['aktif', 'nonaktif'])],
+        ]);
+
+        if (blank($data['password'] ?? null)) {
+            unset($data['password']);
+        }
+
+        DB::transaction(function () use ($data, $user): void {
+            $user->update($data);
             HostingActivity::query()->create([
                 'username' => $user->username,
-                'aktivitas' => 'akun_dibuat',
-                'deskripsi' => 'Akun pengguna hosting dibuat oleh administrator.',
+                'aktivitas' => 'akun_diperbarui',
+                'deskripsi' => 'Data akun pengguna diperbarui oleh administrator.',
             ]);
         });
 
-        return redirect()->route('admin.users.index')->with('status', 'Pengguna berhasil didaftarkan.');
+        return redirect()->route('admin.users.index')->with('status', 'Data pengguna berhasil diperbarui.');
+    }
+
+    public function destroy(string $username): RedirectResponse
+    {
+        $user = PortalUser::query()->whereKey($username)->firstOrFail();
+        $user->delete();
+
+        return redirect()->route('admin.users.index')->with('status', 'Akun dan metadata hosting pengguna berhasil dihapus.');
     }
 
     public function checkAvailability(Request $request): JsonResponse
     {
         $validator = Validator::make($request->query(), [
-            'username' => ['nullable', 'string', 'max:50', 'regex:/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{2,49}$/'],
+            'username' => ['nullable', 'string', 'max:32', 'regex:/^[a-z_][a-z0-9_-]{2,31}$/'],
             'email' => ['nullable', 'string', 'email', 'max:100'],
+            'except_username' => ['nullable', 'string', 'max:50', 'exists:tbl_pengguna,username'],
         ]);
 
         if ($validator->fails()) {
@@ -102,11 +144,17 @@ class PortalUserController extends Controller
         $availability = [];
 
         if (! empty($data['username'])) {
-            $availability['username'] = ! PortalUser::query()->where('username', $data['username'])->exists();
+            $reservedUsers = ['root', 'www-data', 'nobody', 'mysql', 'postgres', 'daemon', 'bin', 'sys', 'sync'];
+            $availability['username'] = ! in_array($data['username'], $reservedUsers, true)
+                && ! PortalUser::query()->where('username', $data['username'])
+                ->when(! empty($data['except_username']), fn ($query) => $query->where('username', '!=', $data['except_username']))
+                ->exists();
         }
 
         if (! empty($data['email'])) {
-            $availability['email'] = ! PortalUser::query()->where('email', $data['email'])->exists();
+            $availability['email'] = ! PortalUser::query()->where('email', $data['email'])
+                ->when(! empty($data['except_username']), fn ($query) => $query->where('username', '!=', $data['except_username']))
+                ->exists();
         }
 
         return response()->json(['available' => $availability]);

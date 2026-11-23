@@ -319,6 +319,60 @@ def create_account(payload):
         raise
 
 
+def validate_os_username(payload):
+    username = payload.get("username")
+    if not isinstance(username, str) or not USERNAME_RE.fullmatch(username) or username in RESERVED_USERS:
+        raise ProvisioningError("invalid Linux username")
+    return username
+
+
+def create_hosting_user(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    try:
+        pwd.getpwnam(username)
+    except KeyError:
+        pass
+    else:
+        raise ProvisioningError("Linux username already exists")
+
+    os.makedirs(HOSTING_ROOT, mode=0o711, exist_ok=True)
+    if os.path.islink(HOSTING_ROOT):
+        raise ProvisioningError("hosting root cannot be a symbolic link")
+    root_stat = os.stat(HOSTING_ROOT)
+    if not os.path.isdir(HOSTING_ROOT) or root_stat.st_uid != 0 or root_stat.st_mode & 0o022:
+        raise ProvisioningError("hosting root must be a root-owned directory not writable by other users")
+    home = os.path.join(HOSTING_ROOT, username)
+    if os.path.lexists(home):
+        raise ProvisioningError("account directory already exists")
+
+    user_created = False
+    try:
+        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", home, "--shell", "/usr/sbin/nologin", "--user-group", username])
+        user_created = True
+        account = pwd.getpwnam(username)
+        web_gid = grp.getgrnam("www-data").gr_gid
+        os.mkdir(home, 0o750)
+        os.chown(home, account.pw_uid, web_gid)
+        os.chmod(home, 0o710)
+        for folder, mode in (("public_html", 0o2750), ("app", 0o700), ("logs", 0o700), ("tmp", 0o700)):
+            path = os.path.join(home, folder)
+            os.mkdir(path, mode)
+            os.chown(path, account.pw_uid, web_gid if folder == "public_html" else account.pw_gid)
+            os.chmod(path, mode)
+        return {"ok": True, "username": username, "home": home, "status": "created"}
+    except Exception:
+        if user_created:
+            try:
+                run(["/usr/sbin/userdel", username])
+            except Exception:
+                pass
+        if os.path.isdir(home) and not os.path.islink(home):
+            shutil.rmtree(home, ignore_errors=True)
+        raise
+
+
 def process_connection(conn):
     credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", credentials)
@@ -337,7 +391,13 @@ def process_connection(conn):
         raise ProvisioningError("request too large")
 
     payload = json.loads(raw.decode("utf-8"))
-    result = create_account(payload)
+    action = payload.get("action")
+    if action == "create_account":
+        result = create_account(payload)
+    elif action == "create_user":
+        result = create_hosting_user(payload)
+    else:
+        raise ProvisioningError("unsupported provisioning action")
     conn.sendall(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
 
 

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
-import { Bell, ChevronRight, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, Palette, UserPlus, Users, X } from '@lucide/vue';
+import { Bell, ChevronRight, Cloud, LayoutDashboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, Palette, Users, X } from '@lucide/vue';
 
 defineProps({ title: { type: String, required: true }, subtitle: { type: String, default: '' }, admin: { type: Object, default: () => ({}) } });
 
@@ -25,7 +25,7 @@ const logout = () => router.post('/admin/logout');
             <div class="flex h-[82px] items-center justify-between border-b border-slate-100 px-5 dark:border-slate-800" :class="collapsed ? 'lg:justify-center lg:px-3' : ''">
                 <Link href="/admin" class="flex min-w-0 items-center gap-3">
                     <span class="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-blue-600 text-white shadow-lg shadow-indigo-500/25">
-                        <svg viewBox="0 0 32 32" class="h-6 w-6" fill="none" aria-hidden="true"><path d="M8 22.5h15a4.5 4.5 0 0 0 .3-9A7.5 7.5 0 0 0 9 12a5.3 5.3 0 0 0-1 10.5Z" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="m13 19 3-3 3 3m-3-3v7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        <Cloud :size="22" :stroke-width="2" aria-hidden="true" />
                     </span>
                     <span v-if="!collapsed" class="min-w-0 leading-tight"><span class="block truncate text-[15px] font-bold tracking-tight text-slate-900 dark:text-white">Hostpanel</span><span class="mt-1 block text-[10px] font-semibold uppercase tracking-[.16em] text-slate-400">Admin workspace</span></span>
                 </Link>
@@ -40,9 +40,6 @@ const logout = () => router.post('/admin/logout');
                     </Link>
                     <Link href="/admin/users" class="group flex h-11 items-center gap-3 rounded-xl px-3 text-[13px] font-semibold transition" :class="isUsersPage && page.url === '/admin/users' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'" :title="collapsed ? 'Data pengguna' : undefined" @click="mobileOpen = false">
                         <Users :size="18" :stroke-width="1.8" class="shrink-0" /><span v-if="!collapsed">Data Pengguna</span>
-                    </Link>
-                    <Link href="/admin/users/create" class="group flex h-11 items-center gap-3 rounded-xl px-3 text-[13px] font-semibold transition" :class="page.url === '/admin/users/create' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'" :title="collapsed ? 'Tambah pengguna' : undefined" @click="mobileOpen = false">
-                        <UserPlus :size="18" :stroke-width="1.8" class="shrink-0" /><span v-if="!collapsed">Tambah Pengguna</span>
                     </Link>
                     <Link href="/admin/appearance" class="group flex h-11 items-center gap-3 rounded-xl px-3 text-[13px] font-semibold transition" :class="page.url.startsWith('/admin/appearance') ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'" :title="collapsed ? 'Tampilan halaman utama' : undefined" @click="mobileOpen = false">
                         <Palette :size="18" :stroke-width="1.8" class="shrink-0" /><span v-if="!collapsed">Tampilan Home</span>

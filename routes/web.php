@@ -34,8 +34,9 @@ Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function
     Route::post('/logout', [AdminSessionController::class, 'destroy'])->name('logout');
     Route::get('/', AdminDashboardController::class)->name('dashboard');
     Route::get('/users', [PortalUserController::class, 'index'])->name('users.index');
-    Route::get('/users/create', [PortalUserController::class, 'create'])->name('users.create');
     Route::post('/users', [PortalUserController::class, 'store'])->name('users.store');
+    Route::put('/users/{username}', [PortalUserController::class, 'update'])->where('username', '[A-Za-z0-9_.-]+')->name('users.update');
+    Route::delete('/users/{username}', [PortalUserController::class, 'destroy'])->where('username', '[A-Za-z0-9_.-]+')->name('users.destroy');
     Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
     Route::get('/appearance', [SiteAppearanceController::class, 'edit'])->name('appearance.edit');
     Route::post('/appearance', [SiteAppearanceController::class, 'update'])->name('appearance.update');
