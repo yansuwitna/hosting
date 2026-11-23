@@ -19,14 +19,14 @@ Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=yes
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/etc /srv/hosting
+ReadWritePaths=/srv/hosting
 
 [Install]
 WantedBy=multi-user.target

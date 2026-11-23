@@ -87,7 +87,7 @@ class PortalUserController extends Controller
             HostingActivity::query()->where('username', $data['username'])->delete();
             HostingSettings::query()->where('username', $data['username'])->delete();
             PortalUser::query()->whereKey($data['username'])->delete();
-            return back()->withErrors(['username' => 'Akun sistem operasi gagal dibuat. Data akun portal dibatalkan. Periksa worker lalu coba lagi.']);
+            return back()->withErrors(['username' => 'Akun sistem operasi gagal dibuat. Data akun portal dibatalkan. '.$exception->getMessage()]);
         }
 
         return redirect()->route('admin.users.index')->with('status', 'Pengguna berhasil didaftarkan.');
