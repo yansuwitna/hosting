@@ -26,7 +26,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/subuid /etc/subgid /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/php/8.3/fpm/pool.d /srv/hosting
+ReadWritePaths=/etc /srv/hosting
 
 [Install]
 WantedBy=multi-user.target
