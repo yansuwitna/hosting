@@ -1,9 +1,14 @@
 /vendor
 /node_modules
 /public/hot
+/public/storage
 /.env
+/.env.backup
+/.env.production
 /.phpunit.cache
-/storage/*
+/storage/*.key
 /database/*.sqlite
 /bootstrap/cache/*.php
+__pycache__/
+*.py[cod]
 pesan.txt
