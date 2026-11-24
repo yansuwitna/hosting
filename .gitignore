@@ -12,3 +12,4 @@
 __pycache__/
 *.py[cod]
 pesan.txt
+/deploy/ansible/inventory.yml

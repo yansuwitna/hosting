@@ -17,7 +17,7 @@ One-command end-to-end installer for Hosting Panel across systemd Linux distros
 Options:
   --domain DOMAIN          Primary panel/hosting domain (e.g. hostingku.my.id)
   --root-domains LIST      Comma-separated root domains for tenant subdomains (default: DOMAIN)
-  --app-dir DIR            Production install path (default: /var/www/hosting-panel)
+  --app-dir DIR            Production install path (default: /var/www/html)
   --php-version VER        Preferred PHP-FPM version for panel (default: 8.3)
   --pma-version VER        Official phpMyAdmin 5.2.x version (default: latest from phpmyadmin.net)
   --skip-deps              Skip running install-dependencies.sh
@@ -33,7 +33,7 @@ EOF
 
 DOMAIN="${HOSTING_DOMAIN:-}"
 ROOT_DOMAINS="${HOSTING_ROOT_DOMAINS:-}"
-APP_DIR="${HOSTING_APP_DIR:-/var/www/hosting-panel}"
+APP_DIR="${HOSTING_APP_DIR:-/var/www/html}"
 PREFERRED_PHP="${PHP_DEFAULT_VERSION:-8.3}"
 PMA_VERSION="${PHPMYADMIN_VERSION:-}"
 SKIP_DEPS="no"
@@ -157,19 +157,25 @@ FLUSH PRIVILEGES;
 SQL
 
 # 4. Sync application code & write production .env
-echo "[4/10] Menyalin kode aplikasi ke ${APP_DIR} dan menyiapkan .env..."
+echo "[4/10] Menyiapkan kode aplikasi di ${APP_DIR} dan menulis .env..."
 install -d -o hosting-panel -g hosting-panel -m 0750 "${APP_DIR}"
-rsync -a --delete \
-    --exclude='.git' \
-    --exclude='.env' \
-    --exclude='vendor' \
-    --exclude='node_modules' \
-    --exclude='public/build' \
-    --exclude='storage/framework/sessions/*' \
-    --exclude='storage/framework/views/*' \
-    --exclude='storage/framework/cache/*' \
-    --exclude='storage/logs/*' \
-    "${source_root}/" "${APP_DIR}/"
+src_real="$(realpath "${source_root}")"
+app_real="$(realpath "${APP_DIR}")"
+if [[ "${src_real}" != "${app_real}" ]]; then
+    rsync -a --delete \
+        --exclude='.git' \
+        --exclude='.env' \
+        --exclude='vendor' \
+        --exclude='node_modules' \
+        --exclude='public/build' \
+        --exclude='storage/framework/sessions/*' \
+        --exclude='storage/framework/views/*' \
+        --exclude='storage/framework/cache/*' \
+        --exclude='storage/logs/*' \
+        "${source_root}/" "${APP_DIR}/"
+else
+    rm -f "${APP_DIR}/index.nginx-debian.html"
+fi
 
 existing_app_key="$(read_env_value "${existing_env}" "APP_KEY")"
 if [[ "${existing_app_key}" == "base64:6jOIVCMFRn+ULqomBgOvLbBt4xp+PmglyREgH93Sn+I=" ]]; then
@@ -389,6 +395,9 @@ fi
 
 # 9. Configure Nginx vhosts (catch-all, panel, phpMyAdmin)
 echo "[9/10] Menyiapkan Virtual Host Nginx (${NGINX_LAYOUT})..."
+if [[ -L /etc/nginx/sites-enabled/default || -f /etc/nginx/sites-enabled/default ]]; then
+    rm -f /etc/nginx/sites-enabled/default
+fi
 install -o root -g root -m 0644 "${source_root}/provisioner/hosting-default.conf" /etc/nginx/conf.d/hosting-default.conf
 
 tmp_nginx_dir="$(mktemp -d)"

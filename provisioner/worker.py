@@ -24,7 +24,7 @@ import traceback
 SOCKET_PATH = os.environ.get("PROVISIONER_SOCKET", "/run/hosting-provisioner.sock")
 HOSTING_ROOT = os.environ.get("HOSTING_ROOT", "/srv/hosting")
 PUBLIC_ROOT = os.environ.get("HOSTING_PUBLIC_ROOT", "/home")
-HOSTING_ENV_FILE = os.environ.get("HOSTING_ENV_FILE", "/root/app/.env")
+HOSTING_ENV_FILE = os.environ.get("HOSTING_ENV_FILE", "/var/www/html/.env")
 ALLOWED_UID = int(os.environ.get("PROVISIONER_ALLOWED_UID", "-1"))
 MAX_REQUEST = 65_536
 SYSTEM_CONFIG_LOCK = threading.Lock()

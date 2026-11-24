@@ -6,12 +6,12 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "${script_dir}/lib-distro.sh"
 
-APP_DIR="${HOSTING_APP_DIR:-/var/www/hosting-panel}"
+APP_DIR="${HOSTING_APP_DIR:-/var/www/html}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --app-dir) APP_DIR="${2:?Missing value for --app-dir}"; shift 2 ;;
         -h|--help)
-            echo "Usage: ./scripts/healthcheck.sh [--app-dir /var/www/hosting-panel]"
+            echo "Usage: ./scripts/healthcheck.sh [--app-dir /var/www/html]"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -133,6 +133,10 @@ if [[ -n "${WEB_USER:-}" && -d "${APP_DIR}/public/build" ]]; then
     else
         fail "User web (${WEB_USER}) tidak dapat membaca ${APP_DIR}/public/build/manifest.json (cek setfacl)"
     fi
+fi
+
+if [[ "${APP_DIR}" == "/var/www/html" && -e /etc/nginx/sites-enabled/default ]]; then
+    fail "Site bawaan /etc/nginx/sites-enabled/default masih aktif (hapus agar /var/www/html/.env tidak terekspos)"
 fi
 
 # Check SELinux booleans if SELinux is enforcing

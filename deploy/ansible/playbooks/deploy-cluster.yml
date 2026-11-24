@@ -1,0 +1,250 @@
+---
+# Playbook untuk Skenario 3: Multi-VPS Cluster
+# - VPS 1 (master)       : Panel Hosting (Control Plane)
+# - VPS 2, 3, ... (nodes): Server Hosting terpisah (mis. 1 VPS = 1 Domain)
+# Jalankan dari VPS Master:
+#   cd deploy/ansible && ansible-playbook playbooks/deploy-cluster.yml
+
+- name: Validasi konfigurasi cluster sebelum deploy
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Pastikan cluster_agent_token sudah diganti dan minimal 32 karakter
+      ansible.builtin.assert:
+        that:
+          - cluster_agent_token is defined
+          - cluster_agent_token | length >= 32
+          - "'GANTI_DENGAN_TOKEN' not in cluster_agent_token"
+        fail_msg: >-
+          Ganti cluster_agent_token di deploy/ansible/inventory.yml dengan token acak >= 32 karakter!
+          Contoh: python3 -c "import secrets; print(secrets.token_hex(32))"
+
+- name: "[Tahap 1] Siapkan jaringan privat WireGuard mesh (Master <-> Worker Nodes)"
+  hosts: master:worker_nodes
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Pasang wireguard-tools pada semua node (lintas distro)
+      ansible.builtin.package:
+        name: wireguard-tools
+        state: present
+      when: enable_wireguard | default(true) | bool
+
+    - name: Buat direktori /etc/wireguard
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: enable_wireguard | default(true) | bool
+
+    - name: Generate private/public key WireGuard secara idempoten
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [[ ! -f /etc/wireguard/wg-hosting.key ]]; then
+          umask 077
+          wg genkey | tee /etc/wireguard/wg-hosting.key | wg pubkey > /etc/wireguard/wg-hosting.pub
+        fi
+        cat /etc/wireguard/wg-hosting.pub
+      args:
+        executable: /bin/bash
+      register: wg_pub_cmd
+      changed_when: false
+      when: enable_wireguard | default(true) | bool
+
+    - name: Baca private key WireGuard lokal
+      ansible.builtin.slurp:
+        src: /etc/wireguard/wg-hosting.key
+      register: wg_priv_slurp
+      no_log: true
+      when: enable_wireguard | default(true) | bool
+
+    - name: Simpan fakta key WireGuard di memori Ansible
+      ansible.builtin.set_fact:
+        wg_public_key: "{{ wg_pub_cmd.stdout | trim }}"
+        wg_private_key: "{{ wg_priv_slurp.content | b64decode | trim }}"
+      no_log: true
+      when: enable_wireguard | default(true) | bool
+
+    - name: Tulis konfigurasi /etc/wireguard/wg0.conf pada Master (hub)
+      ansible.builtin.copy:
+        dest: /etc/wireguard/wg0.conf
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          [Interface]
+          Address = {{ private_ip }}/24
+          ListenPort = {{ wireguard_port | default(51820) }}
+          PrivateKey = {{ wg_private_key }}
+          {% for host in groups['worker_nodes'] %}
+
+          # Worker: {{ host }} ({{ hostvars[host]['node_domain'] }})
+          [Peer]
+          PublicKey = {{ hostvars[host]['wg_public_key'] }}
+          AllowedIPs = {{ hostvars[host]['private_ip'] }}/32
+          Endpoint = {{ hostvars[host]['public_ip'] }}:{{ wireguard_port | default(51820) }}
+          PersistentKeepalive = 25
+          {% endfor %}
+      no_log: true
+      when:
+        - enable_wireguard | default(true) | bool
+        - inventory_hostname in groups['master']
+
+    - name: Tulis konfigurasi /etc/wireguard/wg0.conf pada Worker Nodes (spoke)
+      vars:
+        master_host: "{{ groups['master'][0] }}"
+      ansible.builtin.copy:
+        dest: /etc/wireguard/wg0.conf
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          [Interface]
+          Address = {{ private_ip }}/24
+          ListenPort = {{ wireguard_port | default(51820) }}
+          PrivateKey = {{ wg_private_key }}
+
+          # Master Panel: {{ master_host }}
+          [Peer]
+          PublicKey = {{ hostvars[master_host]['wg_public_key'] }}
+          AllowedIPs = {{ hostvars[master_host]['private_ip'] }}/32
+          Endpoint = {{ hostvars[master_host]['public_ip'] }}:{{ wireguard_port | default(51820) }}
+          PersistentKeepalive = 25
+      no_log: true
+      when:
+        - enable_wireguard | default(true) | bool
+        - inventory_hostname in groups['worker_nodes']
+
+    - name: Aktifkan dan jalankan interface WireGuard wg0
+      ansible.builtin.systemd:
+        name: wg-quick@wg0
+        enabled: true
+        state: restarted
+      when: enable_wireguard | default(true) | bool
+
+- name: "[Tahap 2] Setup VPS 1 Master Panel"
+  hosts: master
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Jalankan setup-server.sh pada VPS Master
+      ansible.builtin.command:
+        cmd: >-
+          {{ remote_repo_path }}/scripts/setup-server.sh
+          --domain "{{ panel_domain }}"
+          --root-domains "{{ root_domains }}"
+          --app-dir "{{ app_dir }}"
+          --php-version "{{ php_default_version }}"
+          --skip-admin
+          --yes
+      changed_when: true
+
+    - name: Pastikan direktori konfigurasi cluster /etc/hosting-panel ada
+      ansible.builtin.file:
+        path: /etc/hosting-panel
+        state: directory
+        owner: root
+        group: hosting-panel
+        mode: "0750"
+
+    - name: Simpan peta node & domain cluster ke /etc/hosting-panel/nodes.json
+      ansible.builtin.copy:
+        dest: /etc/hosting-panel/nodes.json
+        owner: root
+        group: hosting-panel
+        mode: "0640"
+        content: |
+          {
+            "panel_domain": "{{ panel_domain }}",
+            "nodes": [
+          {% for host in groups['worker_nodes'] %}
+              {
+                "name": "{{ host }}",
+                "agent_url": "http://{{ hostvars[host]['private_ip'] }}:{{ hostvars[host]['agent_port'] | default(8443) }}",
+                "api_token": "{{ hostvars[host]['node_agent_token'] | default(cluster_agent_token) }}",
+                "node_domain": "{{ hostvars[host]['node_domain'] }}",
+                "root_domains": {{ (hostvars[host]['node_root_domains'] | default(hostvars[host]['node_domain'])).split(',') | map('trim') | list | to_json }},
+                "phpmyadmin_url": "https://db.{{ hostvars[host]['node_domain'] }}"
+              }{{ ',' if not loop.last else '' }}
+          {% endfor %}
+            ]
+          }
+      no_log: true
+
+- name: "[Tahap 3] Setup Semua VPS Worker Nodes (VPS 2, VPS 3, ...)"
+  hosts: worker_nodes
+  become: true
+  gather_facts: true
+  vars:
+    master_host: "{{ groups['master'][0] }}"
+    master_panel_url: "https://{{ hostvars[master_host]['panel_domain'] }}"
+  tasks:
+    - name: Pastikan paket rsync tersedia di worker node
+      ansible.builtin.package:
+        name: rsync
+        state: present
+
+    - name: Pastikan direktori source tersedia di worker node
+      ansible.builtin.file:
+        path: "{{ remote_repo_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Sinkronkan repository dari VPS Master ke Worker Node
+      ansible.builtin.command:
+        cmd: >-
+          rsync -az --delete
+          --exclude='.git'
+          --exclude='.env'
+          --exclude='vendor'
+          --exclude='node_modules'
+          --exclude='public/build'
+          --exclude='storage'
+          "{{ local_repo_path }}/"
+          "{{ ansible_user | default('root') }}@{{ ansible_host }}:{{ remote_repo_path }}/"
+      delegate_to: localhost
+      become: false
+      changed_when: true
+
+    - name: Jalankan setup-node.sh pada Worker Node
+      ansible.builtin.command:
+        cmd: >-
+          {{ remote_repo_path }}/scripts/setup-node.sh
+          --node-domain "{{ node_domain }}"
+          --root-domains "{{ node_root_domains | default(node_domain) }}"
+          --panel-url "{{ master_panel_url }}"
+          --listen "{{ private_ip }}:{{ agent_port | default(8443) }}"
+          --agent-token "{{ node_agent_token | default(cluster_agent_token) }}"
+          --php-version "{{ php_default_version }}"
+      no_log: true
+      changed_when: true
+
+- name: "[Tahap 4] Verifikasi koneksi dari VPS Master ke setiap Worker Node"
+  hosts: master
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Uji endpoint /health tiap Worker Node via jaringan privat
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[item]['private_ip'] }}:{{ hostvars[item]['agent_port'] | default(8443) }}/health"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ hostvars[item]['node_agent_token'] | default(cluster_agent_token) }}"
+        return_content: true
+        status_code: 200
+      loop: "{{ groups['worker_nodes'] }}"
+      register: node_health_checks
+
+    - name: Ringkasan status seluruh Worker Nodes
+      ansible.builtin.debug:
+        msg: >-
+          Node {{ item.item }} ({{ hostvars[item.item]['node_domain'] }}) ->
+          OK | OS: {{ (item.content | from_json).os }} |
+          PHP: {{ (item.content | from_json).php_versions }} |
+          Node.js: {{ (item.content | from_json).node_versions }}
+      loop: "{{ node_health_checks.results }}"

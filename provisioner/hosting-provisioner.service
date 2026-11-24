@@ -12,7 +12,7 @@ Environment=PROVISIONER_SOCKET=/run/hosting-provisioner.sock
 Environment=HOSTING_ROOT=/srv/hosting
 Environment=HOSTING_PUBLIC_ROOT=/home
 Environment=HOSTING_DOMAIN=tkj-smkn1abang.my.id
-Environment=HOSTING_ENV_FILE=/root/app/.env
+Environment=HOSTING_ENV_FILE=/var/www/html/.env
 Environment=PHP_FPM_VERSION=8.3
 Environment=PROVISIONER_GROUP=hosting-panel
 EnvironmentFile=/etc/default/hosting-provisioner

@@ -1,0 +1,43 @@
+---
+# Playbook Healthcheck terpusat untuk semua VPS (Single / Master / Worker Nodes)
+# Jalankan: cd deploy/ansible && ansible-playbook playbooks/healthcheck-all.yml
+
+- name: Healthcheck VPS Panel (Single / Master)
+  hosts: single_vps:master
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Jalankan healthcheck.sh
+      ansible.builtin.command:
+        cmd: "{{ remote_repo_path }}/scripts/healthcheck.sh --app-dir {{ app_dir }}"
+      register: panel_hc
+      changed_when: false
+
+    - name: Tampilkan hasil healthcheck panel
+      ansible.builtin.debug:
+        var: panel_hc.stdout_lines
+
+- name: Healthcheck semua Worker Nodes
+  hosts: worker_nodes
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Periksa layanan inti, MariaDB, Nginx, dan Remote Agent
+      ansible.builtin.shell: |
+        set -euo pipefail
+        source "{{ remote_repo_path }}/scripts/lib-distro.sh"
+        detect_system_bins
+        "${NGINX_BIN}" -t >/dev/null
+        "${MARIADB_BIN}" --protocol=socket --user=root -e 'SELECT 1;' >/dev/null
+        systemctl is-active --quiet nginx mariadb hosting-node-agent
+        token="$(read_env_value /etc/default/hosting-node-agent PROVISIONER_API_TOKEN)"
+        listen="$(read_env_value /etc/default/hosting-node-agent PROVISIONER_LISTEN_HTTP)"
+        curl -fsS -H "Authorization: Bearer ${token}" "http://${listen}/health"
+      args:
+        executable: /bin/bash
+      register: worker_hc
+      changed_when: false
+
+    - name: Tampilkan status Worker Node
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ worker_hc.stdout }}"

@@ -25,8 +25,16 @@ Skrip `scripts/setup-server.sh` otomatis menjalankan `scripts/install-dependenci
 
 Skrip operasional lain yang tersedia di `scripts/`:
 - `./scripts/install-dependencies.sh` — hanya memasang paket sistem & multi-versi PHP/Node.js.
+- `./scripts/setup-node.sh` — memasang VPS khusus Worker Node (Nginx, PHP/Node, MariaDB, phpMyAdmin SSO, `hosting-node-agent.service`) untuk arsitektur Multi-VPS.
+- `./scripts/ansible-deploy.sh` — otomatisasi deployment & update lintas VPS dari VPS Master menggunakan Ansible (`deploy/ansible/`).
 - `./scripts/update-app.sh` — memperbarui aplikasi produksi secara aman (sync source, Composer/Vite, migrasi, pulihkan ACL, sinkronkan `worker.py`, reload service).
 - `./scripts/healthcheck.sh` — memeriksa kesehatan seluruh layanan, socket provisioner, MariaDB, ACL, SELinux, dan endpoint Nginx/phpMyAdmin.
+
+Panduan deployment berdasarkan arsitektur yang dipilih:
+- [panduan-arsitektur-deploy.md](panduan-arsitektur-deploy.md) — perbandingan & ringkasan seluruh opsi deployment.
+- [panduan-1-vps-1-domain.md](panduan-1-vps-1-domain.md) — panduan langsung **1 VPS, 1 Domain**.
+- [panduan-1-vps-banyak-domain.md](panduan-1-vps-banyak-domain.md) — panduan langsung **1 VPS, Banyak Domain**.
+- [panduan-multi-vps-ansible.md](panduan-multi-vps-ansible.md) — panduan langsung **1 Master + Banyak VPS (Setiap VPS 1 Domain)** dengan otomatisasi Ansible + WireGuard/Tailscale.
 
 ## Menjalankan lokal
 

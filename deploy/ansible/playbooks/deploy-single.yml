@@ -1,0 +1,69 @@
+---
+# Playbook untuk Skenario 1 (1 VPS, 1 Domain) dan Skenario 2 (1 VPS, Banyak Domain)
+# Jalankan dari VPS Master/Control Machine:
+#   cd deploy/ansible && ansible-playbook playbooks/deploy-single.yml
+
+- name: Deploy Hosting Panel (Single VPS — 1 Domain atau Multi-Domain)
+  hosts: single_vps
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Pastikan paket rsync tersedia di host target
+      ansible.builtin.package:
+        name: rsync
+        state: present
+      when: ansible_connection | default('ssh') != 'local'
+
+    - name: Pastikan direktori source ada di host target
+      ansible.builtin.file:
+        path: "{{ remote_repo_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: ansible_connection | default('ssh') != 'local'
+
+    - name: Sinkronkan source repository dari control machine ke host target
+      ansible.builtin.command:
+        cmd: >-
+          rsync -az --delete
+          --exclude='.git'
+          --exclude='.env'
+          --exclude='vendor'
+          --exclude='node_modules'
+          --exclude='public/build'
+          --exclude='storage/logs/*'
+          "{{ local_repo_path }}/"
+          "{{ ansible_user | default('root') }}@{{ ansible_host }}:{{ remote_repo_path }}/"
+      delegate_to: localhost
+      become: false
+      changed_when: true
+      when: ansible_connection | default('ssh') != 'local'
+
+    - name: Jalankan setup-server.sh lintas distro secara non-interaktif
+      ansible.builtin.command:
+        cmd: >-
+          {{ remote_repo_path }}/scripts/setup-server.sh
+          --domain "{{ panel_domain }}"
+          --root-domains "{{ root_domains | default(panel_domain) }}"
+          --app-dir "{{ app_dir }}"
+          --php-version "{{ php_default_version }}"
+          --skip-admin
+          --yes
+      register: setup_result
+      changed_when: true
+
+    - name: Tampilkan ringkasan setup
+      ansible.builtin.debug:
+        var: setup_result.stdout_lines[-15:]
+
+    - name: Jalankan healthcheck akhir
+      ansible.builtin.command:
+        cmd: "{{ remote_repo_path }}/scripts/healthcheck.sh --app-dir {{ app_dir }}"
+      register: hc_result
+      changed_when: false
+
+    - name: Tampilkan hasil healthcheck
+      ansible.builtin.debug:
+        var: hc_result.stdout_lines

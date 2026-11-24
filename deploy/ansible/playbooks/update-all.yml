@@ -1,0 +1,67 @@
+---
+# Playbook untuk memperbarui kode Panel & Worker di seluruh VPS sekaligus.
+# Jalankan: cd deploy/ansible && ansible-playbook playbooks/update-all.yml
+
+- name: Update Hosting Panel pada Single VPS / Master
+  hosts: single_vps:master
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Sinkronkan source ke host remote
+      ansible.builtin.command:
+        cmd: >-
+          rsync -az --delete
+          --exclude='.git'
+          --exclude='.env'
+          --exclude='vendor'
+          --exclude='node_modules'
+          --exclude='public/build'
+          --exclude='storage'
+          "{{ local_repo_path }}/"
+          "{{ ansible_user | default('root') }}@{{ ansible_host }}:{{ remote_repo_path }}/"
+      delegate_to: localhost
+      become: false
+      changed_when: true
+      when: ansible_connection | default('ssh') != 'local'
+
+    - name: Jalankan update-app.sh
+      ansible.builtin.command:
+        cmd: "{{ remote_repo_path }}/scripts/update-app.sh --source {{ remote_repo_path }} --app-dir {{ app_dir }}"
+      changed_when: true
+
+- name: Update Worker Agent pada semua Worker Nodes (VPS 2, VPS 3, ...)
+  hosts: worker_nodes
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Sinkronkan file provisioner ke Worker Node
+      ansible.builtin.command:
+        cmd: >-
+          rsync -az --delete
+          --exclude='.git'
+          --exclude='.env'
+          --exclude='vendor'
+          --exclude='node_modules'
+          --exclude='public/build'
+          --exclude='storage'
+          "{{ local_repo_path }}/"
+          "{{ ansible_user | default('root') }}@{{ ansible_host }}:{{ remote_repo_path }}/"
+      delegate_to: localhost
+      become: false
+      changed_when: true
+
+    - name: Pasang ulang worker.py, node runner, dan skrip SSO phpMyAdmin
+      ansible.builtin.shell: |
+        set -euo pipefail
+        install -o root -g root -m 0755 "{{ remote_repo_path }}/provisioner/worker.py" /usr/local/libexec/hosting-provisioner.py
+        install -o root -g root -m 0755 "{{ remote_repo_path }}/provisioner/hosting-node-runner.sh" /usr/local/libexec/hosting-node-runner.sh
+        if [[ -d /etc/phpmyadmin/conf.d ]]; then
+          install -o root -g root -m 0644 "{{ remote_repo_path }}/provisioner/phpmyadmin-hosting-sso.conf.php" /etc/phpmyadmin/conf.d/hosting-sso.php
+        fi
+        if [[ -d /usr/share/phpmyadmin ]]; then
+          install -o root -g root -m 0644 "{{ remote_repo_path }}/provisioner/phpmyadmin-hosting-signon.php" /usr/share/phpmyadmin/hosting-signon.php
+        fi
+        systemctl restart hosting-node-agent
+      args:
+        executable: /bin/bash
+      changed_when: true

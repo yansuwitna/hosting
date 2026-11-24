@@ -21,10 +21,10 @@ Laravel 13 memerlukan PHP 8.3 atau lebih baru. [Persyaratan resmi Laravel](https
 
 ## 1.5 Instalasi Cepat 1 Perintah (Direkomendasikan — Semua Distro Linux)
 
-Jika ingin melewati langkah manual bagian 2–11 (berlaku untuk Debian/Ubuntu, RHEL/Rocky/Alma/CentOS/Oracle/Fedora, Arch/Manjaro, maupun openSUSE/SLES), salin proyek ini ke `/root/app` lalu jalankan satu perintah sebagai `root`:
+Jika ingin melewati langkah manual bagian 2–11 (berlaku untuk Debian/Ubuntu, RHEL/Rocky/Alma/CentOS/Oracle/Fedora, Arch/Manjaro, maupun openSUSE/SLES), salin proyek ini ke `/var/www/html` lalu jalankan satu perintah sebagai `root`:
 
 ```sh
-cd /root/app
+cd /var/www/html
 ./scripts/setup-server.sh --domain DOMAIN_ANDA
 ```
 
@@ -36,14 +36,16 @@ Skrip `setup-server.sh` otomatis menjalankan:
 
 Setelah selesai, Anda tinggal melanjutkan ke **Bagian 12 (Hubungkan Cloudflare Tunnel)** (atau memasang reverse proxy HTTPS ke `127.0.0.1:8000` jika memakai IP publik langsung). Untuk pembaruan kode ke depan, cukup jalankan `./scripts/update-app.sh` (atau `./scripts/update-app.sh --git-pull`).
 
+> **Ingin memilih arsitektur 1 VPS 1 Domain, 1 VPS Banyak Domain, atau Banyak VPS (VPS 1 Master + VPS 2/3 Worker Nodes) dengan otomatisasi Ansible?** Ikuti panduan lengkapnya di [panduan-arsitektur-deploy.md](panduan-arsitektur-deploy.md).
+
 ---
 
 ## 2. Pasang paket sistem (Manual)
 
-Salin proyek ini ke LXC pada `/root/app`, lalu jalankan skrip sebagai root:
+Salin proyek ini ke LXC pada `/var/www/html`, lalu jalankan skrip sebagai root:
 
 ```sh
-cd /root/app
+cd /var/www/html
 ./scripts/install-dependencies.sh
 ```
 
@@ -100,26 +102,26 @@ install -d -o root -g root -m 0711 /srv/hosting
 
 ## 5. Pasang kode aplikasi
 
-Contoh ini mengasumsikan source berada di `/root/app`. Aplikasi diletakkan di `/var/www/hosting-panel`, agar Nginx dapat mengaksesnya tanpa melewati direktori privat `/root`.
+Contoh ini mengasumsikan source berada di `/var/www/html`. Aplikasi diletakkan di `/var/www/html`, agar Nginx dapat mengaksesnya tanpa melewati direktori privat `/root`.
 
 ```sh
-install -d -o hosting-panel -g hosting-panel -m 0750 /var/www/hosting-panel
+install -d -o hosting-panel -g hosting-panel -m 0750 /var/www/html
 rsync -a \
   --exclude='.git' \
   --exclude='.env' \
   --exclude='vendor' \
   --exclude='node_modules' \
   --exclude='public/build' \
-  /root/app/ /var/www/hosting-panel/
-chown -R hosting-panel:hosting-panel /var/www/hosting-panel
+  /var/www/html/ /var/www/html/
+chown -R hosting-panel:hosting-panel /var/www/html
 ```
 
 Salin konfigurasi awal dan edit `.env`:
 
 ```sh
-cp /var/www/hosting-panel/.env.example /var/www/hosting-panel/.env
-chown hosting-panel:hosting-panel /var/www/hosting-panel/.env
-chmod 0600 /var/www/hosting-panel/.env
+cp /var/www/html/.env.example /var/www/html/.env
+chown hosting-panel:hosting-panel /var/www/html/.env
+chmod 0600 /var/www/html/.env
 ```
 
 Atur paling sedikit nilai berikut:
@@ -160,7 +162,7 @@ Jalankan Composer, npm, dan Artisan sebagai user panel, bukan root:
 
 ```sh
 sudo -u hosting-panel -- bash -c '
-  cd /var/www/hosting-panel &&
+  cd /var/www/html &&
   composer install --no-dev --optimize-autoloader &&
   npm install &&
   npm run build &&
@@ -172,23 +174,23 @@ sudo -u hosting-panel -- bash -c '
 Kembalikan kode aplikasi ke root-owned agar proses panel tidak dapat mengubah source. Beri user panel hak tulis hanya pada storage dan cache Laravel:
 
 ```sh
-chown -R root:hosting-panel /var/www/hosting-panel
-find /var/www/hosting-panel -type d -exec chmod 0750 {} +
-find /var/www/hosting-panel -type f -exec chmod 0640 {} +
+chown -R root:hosting-panel /var/www/html
+find /var/www/html -type d -exec chmod 0750 {} +
+find /var/www/html -type f -exec chmod 0640 {} +
 chown -R hosting-panel:hosting-panel \
-  /var/www/hosting-panel/storage \
-  /var/www/hosting-panel/bootstrap/cache
+  /var/www/html/storage \
+  /var/www/html/bootstrap/cache
 chmod -R u+rwX,g+rwX \
-  /var/www/hosting-panel/storage \
-  /var/www/hosting-panel/bootstrap/cache
+  /var/www/html/storage \
+  /var/www/html/bootstrap/cache
 ```
 
 Nginx perlu membaca asset statis di `public`, tetapi tidak perlu membaca source PHP panel. Beri akses baca ke user Nginx hanya pada `public`:
 
 ```sh
-setfacl -m u:www-data:--x /var/www/hosting-panel
-setfacl -m u:www-data:--x /var/www/hosting-panel/public
-setfacl -R -m u:www-data:rX /var/www/hosting-panel/public/build
+setfacl -m u:www-data:--x /var/www/html
+setfacl -m u:www-data:--x /var/www/html/public
+setfacl -R -m u:www-data:rX /var/www/html/public/build
 ```
 
 Jika build frontend diulang, terapkan kembali ACL pada `public/build`. ACL ini memberi Nginx akses ke asset hasil build tanpa memberi akses baca ke source PHP panel.
@@ -199,7 +201,7 @@ Format perintah adalah `hosting:create-admin {username} {name} {email}` (3 argum
 
 ```sh
 sudo -u hosting-panel -- bash -c \
-  'cd /var/www/hosting-panel && php artisan hosting:create-admin admin "Administrator" admin@DOMAIN_ANDA'
+  'cd /var/www/html && php artisan hosting:create-admin admin "Administrator" admin@DOMAIN_ANDA'
 ```
 
 Perintah meminta kata sandi (minimal 12 karakter) secara interaktif di terminal. Setelah selesai, buka `https://DOMAIN_ANDA/login`.
@@ -236,7 +238,7 @@ Jangan masukkan user panel ke grup `www-data`. Socket FPM dapat dimiliki oleh `h
 Pertama, pasang catch-all `default_server` pada port **`127.0.0.1:8000`** (harus sama dengan port Nginx & Cloudflared, **jangan** memakai port lain seperti `8080`) agar subdomain yang tidak terdaftar langsung mengembalikan `404` dan tidak jatuh ke vhost lain seperti phpMyAdmin:
 
 ```sh
-install -o root -g root -m 0644 /root/app/provisioner/hosting-default.conf \
+install -o root -g root -m 0644 /var/www/html/provisioner/hosting-default.conf \
   /etc/nginx/conf.d/hosting-default.conf
 ```
 
@@ -246,7 +248,7 @@ Selanjutnya buat `/etc/nginx/sites-available/hosting-panel.conf` (ganti `DOMAIN_
 server {
     listen 127.0.0.1:8000;
     server_name DOMAIN_ANDA panel.DOMAIN_ANDA;
-    root /var/www/hosting-panel/public;
+    root /var/www/html/public;
     index index.php;
     server_tokens off;
     autoindex off;
@@ -311,11 +313,11 @@ Salin kedua file bawaan dari repository proyek:
 
 ```sh
 install -o root -g root -m 0644 \
-  /root/app/provisioner/phpmyadmin-hosting-sso.conf.php \
+  /var/www/html/provisioner/phpmyadmin-hosting-sso.conf.php \
   /etc/phpmyadmin/conf.d/hosting-sso.php
 
 install -o root -g root -m 0644 \
-  /root/app/provisioner/phpmyadmin-hosting-signon.php \
+  /var/www/html/provisioner/phpmyadmin-hosting-signon.php \
   /usr/share/phpmyadmin/hosting-signon.php
 ```
 
@@ -326,7 +328,7 @@ Kedua file PHP tersebut membaca parameter domain dari Nginx (`fastcgi_param`), s
 Salin template dari repository dan sesuaikan `DOMAIN_ANDA` (misalnya `tkj-smkn1abang.my.id`):
 
 ```sh
-cp /root/app/provisioner/phpmyadmin.conf /etc/nginx/sites-available/db.DOMAIN_ANDA.conf
+cp /var/www/html/provisioner/phpmyadmin.conf /etc/nginx/sites-available/db.DOMAIN_ANDA.conf
 sed -i 's/tkj-smkn1abang\.my\.id/DOMAIN_ANDA/g' /etc/nginx/sites-available/db.DOMAIN_ANDA.conf
 ```
 
@@ -399,18 +401,18 @@ Pastikan ingress wildcard Tunnel `*.DOMAIN_ANDA` meneruskan request ke `http://1
 
 ## 11. Pasang worker provisioning
 
-Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan source proyek tersedia di `/root/app` pada LXC. Semua path perintah di bawah ini diawali `/`, sehingga tetap benar meski direktori aktif shell Anda adalah `/etc/cloudflared` atau direktori lain.
+Worker berjalan sebagai root, tetapi hanya menerima operasi provisioning yang diizinkan melalui Unix socket. Pastikan source proyek tersedia di `/var/www/html` pada LXC. Semua path perintah di bawah ini diawali `/`, sehingga tetap benar meski direktori aktif shell Anda adalah `/etc/cloudflared` atau direktori lain.
 
 ```sh
 groupadd --system hosting-panel 2>/dev/null || true
-test -f /root/app/provisioner/worker.py || {
-  echo 'File /root/app/provisioner/worker.py tidak ditemukan. Sesuaikan lokasi source proyek.' >&2
+test -f /var/www/html/provisioner/worker.py || {
+  echo 'File /var/www/html/provisioner/worker.py tidak ditemukan. Sesuaikan lokasi source proyek.' >&2
   exit 1
 }
 install -d -o root -g root -m 0755 /usr/local/libexec
-install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
-install -o root -g root -m 0755 /root/app/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
-install -o root -g root -m 0644 /root/app/provisioner/hosting-provisioner.service /etc/systemd/system/hosting-provisioner.service
+install -o root -g root -m 0755 /var/www/html/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+install -o root -g root -m 0755 /var/www/html/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
+install -o root -g root -m 0644 /var/www/html/provisioner/hosting-provisioner.service /etc/systemd/system/hosting-provisioner.service
 id -u hosting-panel
 ```
 
@@ -423,12 +425,12 @@ chown root:root /etc/default/hosting-provisioner
 chmod 0600 /etc/default/hosting-provisioner
 ```
 
-Sesuaikan `HOSTING_DOMAIN` dan `HOSTING_ENV_FILE` pada `/etc/systemd/system/hosting-provisioner.service` agar cocok dengan domain dan lokasi instalasi aplikasi di VPS Anda (`/var/www/hosting-panel/.env`), lalu aktifkan worker:
+Sesuaikan `HOSTING_DOMAIN` dan `HOSTING_ENV_FILE` pada `/etc/systemd/system/hosting-provisioner.service` agar cocok dengan domain dan lokasi instalasi aplikasi di VPS Anda (`/var/www/html/.env`), lalu aktifkan worker:
 
 ```sh
 sed -i 's|^Environment=HOSTING_DOMAIN=.*|Environment=HOSTING_DOMAIN=DOMAIN_ANDA|' \
   /etc/systemd/system/hosting-provisioner.service
-sed -i 's|^Environment=HOSTING_ENV_FILE=.*|Environment=HOSTING_ENV_FILE=/var/www/hosting-panel/.env|' \
+sed -i 's|^Environment=HOSTING_ENV_FILE=.*|Environment=HOSTING_ENV_FILE=/var/www/html/.env|' \
   /etc/systemd/system/hosting-provisioner.service
 systemctl daemon-reload
 systemctl enable --now hosting-provisioner
@@ -553,21 +555,21 @@ Setelah DNS/Tunnel aktif, buka `https://DOMAIN_ANDA/login`. Masuk dengan admin y
 ### Checklist penting saat memperbarui kode di VPS
 1. **Sinkronkan worker & Node runner setiap kali file di `provisioner/` berubah:**
    ```sh
-   install -o root -g root -m 0755 /root/app/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
-   install -o root -g root -m 0755 /root/app/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
+   install -o root -g root -m 0755 /var/www/html/provisioner/worker.py /usr/local/libexec/hosting-provisioner.py
+   install -o root -g root -m 0755 /var/www/html/provisioner/hosting-node-runner.sh /usr/local/libexec/hosting-node-runner.sh
    systemctl restart hosting-provisioner
    ```
 2. **Jalankan migrasi, build frontend, dan clear cache (gunakan user `hosting-panel` untuk `artisan`):**
    ```sh
-   cd /var/www/hosting-panel
+   cd /var/www/html
    sudo -u hosting-panel php artisan migrate --force
    npm run build
-   setfacl -R -m u:www-data:rX /var/www/hosting-panel/public/build
+   setfacl -R -m u:www-data:rX /var/www/html/public/build
    sudo -u hosting-panel php artisan optimize:clear
    ```
    Jika telanjur menjalankan `php artisan` sebagai `root`, pulihkan kepemilikan:
    ```sh
-   chown -R hosting-panel:hosting-panel /var/www/hosting-panel/storage /var/www/hosting-panel/bootstrap/cache
+   chown -R hosting-panel:hosting-panel /var/www/html/storage /var/www/html/bootstrap/cache
    ```
 
 ## 14. Catatan keamanan & kontrol resource
@@ -585,10 +587,10 @@ Anda **tidak perlu mengubah kode PHP, Vue, maupun Python** saat memasang proyek 
 
 | No | File di VPS Baru | Yang Diganti ke `DOMAIN_ANDA` |
 |---|---|---|
-| 1 | `/var/www/hosting-panel/.env` | `APP_URL=https://DOMAIN_ANDA`, `HOSTING_DOMAIN=DOMAIN_ANDA`, `HOSTING_ROOT_DOMAINS=DOMAIN_ANDA`, `PHPMYADMIN_URL=https://db.DOMAIN_ANDA`, `SESSION_DOMAIN=.DOMAIN_ANDA` |
-| 2 | `/etc/nginx/sites-available/hosting-panel.conf` | `server_name DOMAIN_ANDA panel.DOMAIN_ANDA;`, `root /var/www/hosting-panel/public;` |
+| 1 | `/var/www/html/.env` | `APP_URL=https://DOMAIN_ANDA`, `HOSTING_DOMAIN=DOMAIN_ANDA`, `HOSTING_ROOT_DOMAINS=DOMAIN_ANDA`, `PHPMYADMIN_URL=https://db.DOMAIN_ANDA`, `SESSION_DOMAIN=.DOMAIN_ANDA` |
+| 2 | `/etc/nginx/sites-available/hosting-panel.conf` | `server_name DOMAIN_ANDA panel.DOMAIN_ANDA;`, `root /var/www/html/public;` |
 | 3 | `/etc/nginx/sites-available/db.DOMAIN_ANDA.conf` | Salin dari `provisioner/phpmyadmin.conf` lalu jalankan `sed -i 's/tkj-smkn1abang\.my\.id/DOMAIN_ANDA/g' /etc/nginx/sites-available/db.DOMAIN_ANDA.conf` *(file PHP SSO tidak perlu diedit)* |
-| 4 | `/etc/systemd/system/hosting-provisioner.service` | `Environment=HOSTING_DOMAIN=DOMAIN_ANDA` dan `Environment=HOSTING_ENV_FILE=/var/www/hosting-panel/.env` |
+| 4 | `/etc/systemd/system/hosting-provisioner.service` | `Environment=HOSTING_DOMAIN=DOMAIN_ANDA` dan `Environment=HOSTING_ENV_FILE=/var/www/html/.env` |
 | 5 | `/etc/cloudflared/config.yml` & DNS Cloudflare | Route DNS & ingress untuk `DOMAIN_ANDA` dan `*.DOMAIN_ANDA` ke `http://127.0.0.1:8000` |
 
 ### Opsi VPS dengan IP publik langsung (tanpa Cloudflare Tunnel)

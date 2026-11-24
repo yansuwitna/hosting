@@ -17,7 +17,7 @@ syncs provisioner worker + phpMyAdmin SSO scripts, and reloads services.
 
 Options:
   --source DIR      Source repository path (default: parent of scripts/)
-  --app-dir DIR     Production install path (default: /var/www/hosting-panel)
+  --app-dir DIR     Production install path (default: /var/www/html)
   --git-pull        Run 'git pull --ff-only' in source repository before syncing
   --skip-composer   Skip composer install
   --skip-npm        Skip npm install & build
@@ -25,7 +25,7 @@ Options:
 EOF
 }
 
-APP_DIR="${HOSTING_APP_DIR:-/var/www/hosting-panel}"
+APP_DIR="${HOSTING_APP_DIR:-/var/www/html}"
 DO_GIT_PULL="no"
 SKIP_COMPOSER="no"
 SKIP_NPM="no"
@@ -67,15 +67,21 @@ else
 fi
 
 echo "[2/6] Menyinkronkan source ke ${APP_DIR}..."
-rsync -a --delete \
-    --exclude='.git' \
-    --exclude='.env' \
-    --exclude='vendor' \
-    --exclude='node_modules' \
-    --exclude='public/build' \
-    --exclude='storage' \
-    --exclude='bootstrap/cache/*' \
-    "${source_root}/" "${APP_DIR}/"
+src_real="$(realpath "${source_root}")"
+app_real="$(realpath "${APP_DIR}")"
+if [[ "${src_real}" != "${app_real}" ]]; then
+    rsync -a --delete \
+        --exclude='.git' \
+        --exclude='.env' \
+        --exclude='vendor' \
+        --exclude='node_modules' \
+        --exclude='public/build' \
+        --exclude='storage' \
+        --exclude='bootstrap/cache/*' \
+        "${source_root}/" "${APP_DIR}/"
+else
+    echo "  Source dan direktori produksi sama (${APP_DIR}); melewati rsync."
+fi
 
 chown -R hosting-panel:hosting-panel "${APP_DIR}"
 

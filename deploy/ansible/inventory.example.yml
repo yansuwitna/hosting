@@ -1,0 +1,91 @@
+# ==============================================================================
+# Inventory Ansible — Hosting Panel (Pilih Skenario 1, 2, atau 3)
+# Salin file ini menjadi inventory.yml lalu sesuaikan IP, SSH user, dan domain:
+#   cp deploy/ansible/inventory.example.yml deploy/ansible/inventory.yml
+# ==============================================================================
+
+all:
+  vars:
+    # Lokasi source repository di VPS Master (mesin tempat menjalankan ansible)
+    local_repo_path: /var/www/html
+    # Lokasi source repository di VPS target
+    remote_repo_path: /var/www/html
+    # Lokasi aplikasi produksi di VPS Master/Single
+    app_dir: /var/www/html
+    # Versi PHP default untuk panel & worker
+    php_default_version: "8.3"
+    # Aktifkan WireGuard private mesh otomatis untuk Skenario 3 (Banyak VPS)
+    # Set false jika Anda sudah memakai Tailscale atau private LAN provider VPS
+    enable_wireguard: true
+    wireguard_port: 51820
+    # Token bersama untuk komunikasi Master -> Worker (GANTI dengan minimal 32 karakter acak!)
+    # Contoh generate: python3 -c "import secrets; print(secrets.token_hex(32))"
+    cluster_agent_token: "GANTI_DENGAN_TOKEN_ACAK_MINIMAL_32_KARAKTER_HEX"
+
+  children:
+    # --------------------------------------------------------------------------
+    # SKENARIO 1 (1 VPS, 1 Domain) ATAU SKENARIO 2 (1 VPS, Banyak Domain)
+    # Jalankan dengan: ansible-playbook playbooks/deploy-single.yml
+    # --------------------------------------------------------------------------
+    single_vps:
+      hosts:
+        vps_utama:
+          # Gunakan ansible_connection: local jika dijalankan langsung di VPS yang sama,
+          # atau isi ansible_host dengan IP VPS target untuk deploy remote via SSH.
+          ansible_host: 127.0.0.1
+          ansible_connection: local
+          ansible_user: root
+          panel_domain: domain1.my.id
+          # Skenario 1 (1 VPS 1 Domain): isi 1 domain saja
+          # Skenario 2 (1 VPS Banyak Domain): pisahkan dengan koma, contoh:
+          #   root_domains: "domain1.my.id,domain2.my.id,domain3.my.id"
+          root_domains: "domain1.my.id"
+
+    # --------------------------------------------------------------------------
+    # SKENARIO 3 (Banyak VPS: VPS 1 Master Panel + VPS 2, 3, ... Worker Nodes)
+    # Jalankan dengan: ansible-playbook playbooks/deploy-cluster.yml
+    # --------------------------------------------------------------------------
+    master:
+      hosts:
+        vps1_panel:
+          ansible_host: 127.0.0.1
+          ansible_connection: local
+          ansible_user: root
+          # IP publik VPS 1 (diperlukan jika enable_wireguard: true)
+          public_ip: 203.0.113.10
+          # IP privat WireGuard / Tailscale / LAN untuk VPS 1
+          private_ip: 10.88.0.1
+          panel_domain: panel.utama.my.id
+          # Gabungan seluruh domain dari semua worker node
+          root_domains: "domain1.my.id,domain2.my.id"
+
+    worker_nodes:
+      hosts:
+        vps2_domain1:
+          ansible_host: 203.0.113.20
+          ansible_user: root
+          public_ip: 203.0.113.20
+          private_ip: 10.88.0.2
+          agent_port: 8443
+          # 1 VPS = 1 Domain (atau isi banyak domain dipisah koma di node_root_domains)
+          node_domain: domain1.my.id
+          node_root_domains: "domain1.my.id"
+
+        vps3_domain2:
+          ansible_host: 203.0.113.30
+          ansible_user: root
+          public_ip: 203.0.113.30
+          private_ip: 10.88.0.3
+          agent_port: 8443
+          node_domain: domain2.my.id
+          node_root_domains: "domain2.my.id"
+
+        # Tambah VPS 4 di masa depan cukup tambahkan blok host baru di bawah ini:
+        # vps4_domain3:
+        #   ansible_host: 203.0.113.40
+        #   ansible_user: root
+        #   public_ip: 203.0.113.40
+        #   private_ip: 10.88.0.4
+        #   agent_port: 8443
+        #   node_domain: domain3.my.id
+        #   node_root_domains: "domain3.my.id"
