@@ -4,6 +4,7 @@
 /.env
 /.phpunit.cache
 /storage/*.key
+/storage/framework/*
 /database/*.sqlite
 /bootstrap/cache/*.php
 pesan.txt
