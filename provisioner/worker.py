@@ -33,6 +33,28 @@ RESERVED_USERS = {"root", "www-data", "nobody", "mysql", "postgres", "daemon", "
 HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "tkj-smkn1abang.my.id").lower()
 PHP_FPM_VERSION = os.environ.get("PHP_FPM_VERSION", "8.3")
 
+SYSTEMCTL_BINS = ("/usr/bin/systemctl", "/bin/systemctl")
+JOURNALCTL_BINS = ("/usr/bin/journalctl", "/bin/journalctl")
+SYSTEMD_RUN_BINS = ("/usr/bin/systemd-run", "/bin/systemd-run")
+MARIADB_BINS = ("/usr/bin/mariadb", "/usr/bin/mysql")
+SETFACL_BINS = ("/usr/bin/setfacl", "/bin/setfacl")
+FIND_BINS = ("/usr/bin/find", "/bin/find")
+TIMEOUT_BINS = ("/usr/bin/timeout", "/bin/timeout")
+BASH_BINS = ("/bin/bash", "/usr/bin/bash")
+
+
+def system_bin(*candidates):
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return candidates[0]
+
+
+def strip_suffix(value, suffix):
+    if suffix and value.endswith(suffix):
+        return value[:-len(suffix)]
+    return value
+
 
 class ProvisioningError(Exception):
     pass
@@ -84,12 +106,12 @@ def run(args, *, input_text=None):
 def schedule_php_fpm_reload():
     unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
     run([
-        "/usr/bin/systemd-run",
+        system_bin(*SYSTEMD_RUN_BINS),
         "--quiet",
         "--collect",
         f"--unit={unit_name}",
         "--on-active=3s",
-        "/usr/bin/systemctl",
+        system_bin(*SYSTEMCTL_BINS),
         "reload",
         f"php{PHP_FPM_VERSION}-fpm",
     ])
@@ -101,7 +123,7 @@ def sql_string(value):
 
 def database_sql(statement):
     return run(
-        ["/usr/bin/mariadb", "--protocol=socket", "--user=root", "--batch", "--skip-column-names"],
+        [system_bin(*MARIADB_BINS), "--protocol=socket", "--user=root", "--batch", "--skip-column-names"],
         input_text=statement,
     )
 
@@ -144,11 +166,13 @@ def configure_file_manager_permissions(username, account):
     os.chmod(home, 0o710)
     os.chown(public_html, account.pw_uid, web_gid)
     os.chmod(public_html, 0o2750)
-    run(["/usr/bin/setfacl", "-m", "u:hosting-panel:--x", home])
-    run(["/usr/bin/setfacl", "-m", "u:hosting-panel:rwx,m::rwx", public_html])
+    setfacl_bin = system_bin(*SETFACL_BINS)
+    find_bin = system_bin(*FIND_BINS)
+    run([setfacl_bin, "-m", "u:hosting-panel:--x", home])
+    run([setfacl_bin, "-m", "u:hosting-panel:rwx,m::rwx", public_html])
     default_acl = f"u::rwx,u:hosting-panel:rwx,u:{username}:rwx,g::r-x,m::rwx,o::---"
-    run(["/usr/bin/find", public_html, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", default_acl, "{}", "+"])
-    run(["/usr/bin/setfacl", "-R", "-m", "u:hosting-panel:rwX", public_html])
+    run([find_bin, public_html, "-type", "d", "-exec", setfacl_bin, "-d", "-m", default_acl, "{}", "+"])
+    run([setfacl_bin, "-R", "-m", "u:hosting-panel:rwX", public_html])
 
 
 def write_config(path, content):
@@ -267,7 +291,7 @@ php_admin_value[sys_temp_dir] = {home}/tmp
         run(["/usr/sbin/nginx", "-t"])
         if pool is not None:
             schedule_php_fpm_reload()
-        run(["/usr/bin/systemctl", "reload", "nginx"])
+        run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     except Exception:
         for path in reversed(created_paths):
             try:
@@ -276,7 +300,7 @@ php_admin_value[sys_temp_dir] = {home}/tmp
                 pass
         try:
             run(["/usr/sbin/nginx", "-t"])
-            run(["/usr/bin/systemctl", "reload", "nginx"])
+            run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
         except Exception:
             pass
         if pool is not None:
@@ -395,7 +419,7 @@ def create_account(payload):
                     except FileNotFoundError:
                         pass
                 run(["/usr/sbin/nginx", "-t"])
-                run(["/usr/bin/systemctl", "reload", "nginx"])
+                run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
                 if runtime == "php":
                     run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
                     schedule_php_fpm_reload()
@@ -619,12 +643,12 @@ def schedule_php_fpm_reload_version(php_version=None):
     version = php_version or PHP_FPM_VERSION
     unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
     run([
-        "/usr/bin/systemd-run",
+        system_bin(*SYSTEMD_RUN_BINS),
         "--quiet",
         "--collect",
         f"--unit={unit_name}",
         "--on-active=3s",
-        "/usr/bin/systemctl",
+        system_bin(*SYSTEMCTL_BINS),
         "reload",
         f"php{version}-fpm",
     ])
@@ -777,9 +801,10 @@ WantedBy=multi-user.target
 """
     write_config(unit_file, unit)
     os.chmod(unit_file, 0o644)
-    run(["/usr/bin/systemctl", "daemon-reload"])
-    run(["/usr/bin/systemctl", "enable", "--now", node_service_name(domain_id)])
-    run(["/usr/bin/systemctl", "restart", node_service_name(domain_id)])
+    systemctl_bin = system_bin(*SYSTEMCTL_BINS)
+    run([systemctl_bin, "daemon-reload"])
+    run([systemctl_bin, "enable", "--now", node_service_name(domain_id)])
+    run([systemctl_bin, "restart", node_service_name(domain_id)])
 
 
 def remove_node_service(domain_id):
@@ -787,12 +812,13 @@ def remove_node_service(domain_id):
     service = node_service_name(domain_id)
     changed = False
     if os.path.lexists(unit_file):
+        systemctl_bin = system_bin(*SYSTEMCTL_BINS)
         try:
-            run(["/usr/bin/systemctl", "disable", "--now", service])
+            run([systemctl_bin, "disable", "--now", service])
         except ProvisioningError:
             pass
         remove_managed_config(unit_file)
-        run(["/usr/bin/systemctl", "daemon-reload"])
+        run([systemctl_bin, "daemon-reload"])
         changed = True
     return changed
 
@@ -973,7 +999,7 @@ def create_domain(payload):
         run(["/usr/sbin/nginx", "-t"])
         if pool_created:
             schedule_php_fpm_reload_version(runtime_version)
-        run(["/usr/bin/systemctl", "reload", "nginx"])
+        run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     except Exception:
         if enabled_created:
             try:
@@ -1025,7 +1051,7 @@ def delete_domain(payload):
     remove_node_service(domain_id)
     if changed:
         run(["/usr/sbin/nginx", "-t"])
-        run(["/usr/bin/systemctl", "reload", "nginx"])
+        run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     return {"ok": True, "username": username, "domain_id": domain_id, "status": "disabled"}
 
 
@@ -1041,7 +1067,7 @@ def restart_domain(payload):
         unit_content = f.read()
     if f"User={username}\n" not in unit_content:
         raise ProvisioningError("Node.js service does not belong to this hosting user")
-    run(["/usr/bin/systemctl", "restart", node_service_name(domain_id)])
+    run([system_bin(*SYSTEMCTL_BINS), "restart", node_service_name(domain_id)])
     return {"ok": True, "domain_id": domain_id, "status": "restarted"}
 
 
@@ -1085,8 +1111,9 @@ def restart_domain_stream(conn, payload):
     send_event({"type": "chunk", "data": f"==> Restarting {service} (target port: {port or '-'})\n"})
 
     # Start journalctl -f before triggering restart so we capture every single startup line in real time
+    systemctl_bin = system_bin(*SYSTEMCTL_BINS)
     journal_proc = subprocess.Popen(
-        ["/usr/bin/journalctl", "-u", service, "-f", "-n", "0", "--no-pager", "-o", "short-iso"],
+        [system_bin(*JOURNALCTL_BINS), "-u", service, "-f", "-n", "0", "--no-pager", "-o", "short-iso"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
@@ -1099,14 +1126,14 @@ def restart_domain_stream(conn, payload):
     sub_state = "unknown"
     restarts_before = 0
     try:
-        n_str = run(["/usr/bin/systemctl", "show", "-p", "NRestarts", "--value", service])
+        n_str = run([systemctl_bin, "show", "-p", "NRestarts", "--value", service])
         restarts_before = int(n_str) if n_str.isdigit() else 0
     except ProvisioningError:
         pass
 
     try:
         try:
-            run(["/usr/bin/systemctl", "restart", service])
+            run([systemctl_bin, "restart", service])
         except ProvisioningError as error:
             send_event({"type": "chunk", "data": f"[ERROR] {error}\n"})
 
@@ -1136,7 +1163,7 @@ def restart_domain_stream(conn, payload):
             # Poll systemd status & local TCP port
             try:
                 props = run([
-                    "/usr/bin/systemctl", "show",
+                    systemctl_bin, "show",
                     "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts", "-p", "Result",
                     service,
                 ])
@@ -1309,12 +1336,12 @@ def update_domain_root(payload):
             run(["/usr/sbin/nginx", "-t"])
             if pool_created:
                 schedule_php_fpm_reload_version(runtime_version)
-            run(["/usr/bin/systemctl", "reload", "nginx"])
+            run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
         except Exception:
             write_config(available, previous_config)
             try:
                 run(["/usr/sbin/nginx", "-t"])
-                run(["/usr/bin/systemctl", "reload", "nginx"])
+                run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
             except Exception:
                 pass
             raise
@@ -1642,9 +1669,9 @@ def validate_github_repository_payload(payload):
         re.IGNORECASE,
     )
     if https_match and https_match.group(2) not in {".", ".."}:
-        repository_url = f"https://github.com/{https_match.group(1)}/{https_match.group(2).removesuffix('.git')}.git"
+        repository_url = f"https://github.com/{https_match.group(1)}/{strip_suffix(https_match.group(2), '.git')}.git"
     elif ssh_match and ssh_match.group(2) not in {".", ".."}:
-        repository_url = f"git@github.com:{ssh_match.group(1)}/{ssh_match.group(2).removesuffix('.git')}.git"
+        repository_url = f"git@github.com:{ssh_match.group(1)}/{strip_suffix(ssh_match.group(2), '.git')}.git"
     else:
         raise ProvisioningError("Gunakan URL GitHub HTTPS (https://github.com/owner/repo) atau SSH (git@github.com:owner/repo.git)")
 
@@ -1680,7 +1707,7 @@ def run_as_hosting_user(username, args, timeout=300, use_ssh=False):
 
     unit_name = f"hosting-git-{username}-{secrets.token_hex(6)}"
     cmd = [
-        "/usr/bin/systemd-run",
+        system_bin(*SYSTEMD_RUN_BINS),
         "--quiet",
         "--pipe",
         "--wait",
@@ -1746,7 +1773,7 @@ def github_repository_paths(username, relative_root):
             os.mkdir(current_path, 0o2750)
             os.chown(current_path, account.pw_uid, web_gid)
             os.chmod(current_path, 0o2750)
-        run(["/usr/bin/setfacl", "-m", "u:www-data:--x", current_path])
+        run([system_bin(*SETFACL_BINS), "-m", "u:www-data:--x", current_path])
 
     target = os.path.join(public_html, *segments)
     if os.path.commonpath([public_html, target]) != public_html:
@@ -1755,8 +1782,10 @@ def github_repository_paths(username, relative_root):
 
 
 def apply_github_web_permissions(username, account, target):
-    run(["/usr/bin/setfacl", "-R", "-m", "u:hosting-panel:rwX,u:www-data:rX", target])
-    run(["/usr/bin/find", target, "-type", "d", "-exec", "/usr/bin/setfacl", "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-x", "{}", "+"])
+    setfacl_bin = system_bin(*SETFACL_BINS)
+    find_bin = system_bin(*FIND_BINS)
+    run([setfacl_bin, "-R", "-m", "u:hosting-panel:rwX,u:www-data:rX", target])
+    run([find_bin, target, "-type", "d", "-exec", setfacl_bin, "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-x", "{}", "+"])
 
 
 def github_clone(payload):
@@ -1803,7 +1832,7 @@ def github_pull(payload):
     if os.path.realpath(top_level) != os.path.realpath(target):
         raise ProvisioningError("target folder is not the repository root")
     remote = run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "remote", "get-url", "origin"])
-    if remote.removesuffix(".git").rstrip("/").lower() != repository_url.removesuffix(".git").rstrip("/").lower():
+    if strip_suffix(remote.rstrip("/"), ".git").lower() != strip_suffix(repository_url.rstrip("/"), ".git").lower():
         raise ProvisioningError("repository remote does not match the saved GitHub repository")
     run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
     run_as_hosting_user(username, [
@@ -1942,7 +1971,7 @@ def delete_hosting_user(payload):
 
     if nginx_changed:
         run(["/usr/sbin/nginx", "-t"])
-        run(["/usr/bin/systemctl", "reload", "nginx"])
+        run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     for php_ver in changed_php_versions:
         run([f"/usr/sbin/php-fpm{php_ver}", "-t"])
         schedule_php_fpm_reload_version(php_ver)
@@ -2060,10 +2089,12 @@ def sync_cronjobs(payload):
                 or "\n" in command or "\r" in command or "\x00" in command):
             raise ProvisioningError("invalid cron command")
         job_name = str(item.get("name", "job")).replace("\n", " ").replace("\r", " ")[:80]
+        timeout_bin = system_bin(*TIMEOUT_BINS)
+        bash_bin = system_bin(*BASH_BINS)
         wrapped = (
             f"cd {shlex.quote(resolved_dir)} && "
-            f"/usr/bin/timeout --signal=TERM --kill-after=5 300 "
-            f"/bin/bash -c {shlex.quote(command.strip())} "
+            f"{timeout_bin} --signal=TERM --kill-after=5 300 "
+            f"{bash_bin} -c {shlex.quote(command.strip())} "
             f">> {shlex.quote(os.path.join(logs_dir, 'cron.log'))} 2>&1"
         )
         lines.append(f"# {job_name}")
@@ -2129,7 +2160,7 @@ def terminal_exec(payload):
 
     unit_name = f"hosting-term-{username}-{secrets.token_hex(6)}"
     cmd = [
-        "/usr/bin/systemd-run",
+        system_bin(*SYSTEMD_RUN_BINS),
         "--quiet",
         "--pipe",
         "--wait",
@@ -2147,7 +2178,7 @@ def terminal_exec(payload):
     ]
     for key, value in environment.items():
         cmd.extend(["-E", f"{key}={value}"])
-    cmd.extend(["--", "/bin/bash", "-c", wrapper])
+    cmd.extend(["--", system_bin(*BASH_BINS), "-c", wrapper])
 
     started = time.monotonic()
     try:
@@ -2250,7 +2281,7 @@ def terminal_stream(conn, payload):
 
     unit_name = f"hosting-term-{username}-{secrets.token_hex(6)}"
     cmd = [
-        "/usr/bin/systemd-run",
+        system_bin(*SYSTEMD_RUN_BINS),
         "--quiet",
         "--pipe",
         "--wait",
@@ -2268,7 +2299,7 @@ def terminal_stream(conn, payload):
     ]
     for key, value in environment.items():
         cmd.extend(["-E", f"{key}={value}"])
-    cmd.extend(["--", "/bin/bash", "-c", wrapper])
+    cmd.extend(["--", system_bin(*BASH_BINS), "-c", wrapper])
 
     def send_event(obj):
         conn.sendall(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -2353,7 +2384,7 @@ def terminal_stream(conn, payload):
         if timed_out or client_gone:
             try:
                 subprocess.run(
-                    ["/usr/bin/systemctl", "stop", f"{unit_name}.service"],
+                    [system_bin(*SYSTEMCTL_BINS), "stop", f"{unit_name}.service"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,

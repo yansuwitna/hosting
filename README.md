@@ -5,19 +5,19 @@ Fondasi panel hosting multi-pengguna dengan Laravel, Vue, dan Inertia. Rancangan
 ## Kebutuhan
 
 - PHP 8.3+ dengan ekstensi Laravel yang diperlukan (PDO SQLite untuk pengembangan; PDO MySQL untuk produksi)
-- Composer
+- Composer 2
 - Node.js 24 LTS dan npm
-- Ubuntu LXC untuk deployment; jangan gunakan environment produksi untuk pengembangan
+- Debian (11/12/13+) atau Ubuntu (20.04/22.04/24.04/26.04+) VPS/LXC dengan `systemd` untuk deployment; jangan gunakan environment produksi untuk pengembangan
 
-## Instal dependensi sistem di Ubuntu 24.04 LXC
+## Instal dependensi sistem di Debian / Ubuntu VPS/LXC
 
-Workspace ini berjalan di Ubuntu 24.04 LXC, tetapi sandbox tidak mengizinkan perubahan paket sistem di luar `/root/app`. Karena itu saya tidak dapat menjalankan `apt install` langsung. Setelah meninjau skrip, jalankan sendiri di LXC sebagai root:
+Skrip `scripts/install-dependencies.sh` otomatis mendeteksi OS (Debian 11+ atau Ubuntu 20.04+). Jalankan sendiri di VPS/LXC sebagai root:
 
 ```sh
 ./scripts/install-dependencies.sh
 ```
 
-Skrip memasang PHP 8.3/FPM dan ekstensi Laravel, Composer, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS/npm. Skrip menambahkan repository NodeSource dan Cloudflare yang ditandatangani. Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
+Skrip memasang multi-versi PHP (8.1–8.4 sesuai ketersediaan repo; `ppa:ondrej/php` di Ubuntu dan `packages.sury.org/php` di Debian) dengan default CLI PHP 8.3, Composer 2 resmi (`/usr/local/bin/composer`), MariaDB, Nginx, `cloudflared`, Python 3, serta Node.js 24 LTS/npm (dan 20/22 LTS di `/opt/node-*`). Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
 
 ## Menjalankan lokal
 

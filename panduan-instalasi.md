@@ -1,12 +1,12 @@
 # Panduan Instalasi Hosting Panel
 
-Panduan ini memasang fondasi panel pada **Ubuntu 24.04 LXC di Proxmox**. Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
+Panduan ini memasang fondasi panel pada **Debian (11/12/13+) atau Ubuntu (20.04/22.04/24.04/26.04+) VPS/LXC** (misalnya di Proxmox). Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 
 > Panel dan worker provisioning sudah mendukung pembuatan user Linux, direktori akun, manajemen domain/subdomain (**PHP multi-versi**, **Node.js terisolasi**, dan **Statis**), manajemen database MariaDB, **File Explorer** (terbuka di tab baru, upload hingga 20 MB, ZIP/Extract, preview gambar, editor kode), **Deploy GitHub**, **Cron Job**, **Web Terminal terisolasi** (`composer`, `npm`, `php artisan`), dan **phpMyAdmin Dual-Login (Login Manual + Panel SSO)**. LXC berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
 
 ## 1. Prasyarat
 
-- Ubuntu Server 24.04 LTS di LXC Proxmox, sebaiknya unprivileged dan memakai systemd.
+- **Debian 11/12/13+** atau **Ubuntu Server 20.04/22.04/24.04/26.04+ LTS** di VPS/LXC Proxmox (rekomendasi: Debian 12/13 atau Ubuntu 22.04/24.04 LTS), sebaiknya unprivileged dan memakai `systemd`.
 - Domain yang dikelola Cloudflare, tunnel yang sudah dibuat, dan akses administrator ke konfigurasi tunnel/DNS.
 - Resource LXC ditetapkan di Proxmox. Batas CPU/RAM ini berlaku untuk seluruh LXC, bukan per akun.
 - Akses root pada LXC untuk memasang paket dan membuat service worker.
@@ -23,7 +23,7 @@ cd /root/app
 ./scripts/install-dependencies.sh
 ```
 
-Skrip otomatis memasang **multi-versi PHP (8.1, 8.2, 8.3, 8.4)** via PPA `ondrej/php` (dengan default CLI pada PHP 8.3), **multi-versi Node.js (20 LTS, 22 LTS di `/opt/node-*`, dan 24 LTS default sistem)**, Composer, `git`, `openssh-client`, `cron`, `acl`, `rsync`, MariaDB, Nginx, dan `cloudflared`. Jika ingin memilih versi tertentu saja saat instalasi, Anda bisa mengisi variabel environment sebelum menjalankan skrip, misalnya:
+Skrip otomatis mendeteksi OS (Debian/Ubuntu) dan memasang **multi-versi PHP (8.1, 8.2, 8.3, 8.4 — menyesuaikan ketersediaan repo)** melalui `ppa:ondrej/php` (Ubuntu) atau `packages.sury.org/php` (Debian) dengan default CLI pada PHP 8.3, **Composer 2** resmi di `/usr/local/bin/composer`, **multi-versi Node.js (20 LTS, 22 LTS di `/opt/node-*`, dan 24 LTS default sistem)**, `git`, `openssh-client`, `cron`, `acl`, `rsync`, `python3`, `sudo`, MariaDB, Nginx, dan `cloudflared`. Jika ingin memilih versi tertentu saja saat instalasi, Anda bisa mengisi variabel environment sebelum menjalankan skrip, misalnya:
 
 ```sh
 PHP_VERSIONS="8.2 8.3 8.4" NODE_EXTRA_MAJORS="20 22" ./scripts/install-dependencies.sh
@@ -418,9 +418,8 @@ Worker menyiapkan user Linux tanpa login SSH, direktori `/home/<user>/public_htm
 Halaman **Domain & Subdomain** otomatis mendeteksi semua versi PHP-FPM dan Node.js yang terpasang di VPS:
 
 - **Menambah versi PHP lain (misalnya PHP 8.2 / 8.4):**
+  Jika `install-dependencies.sh` sudah pernah dijalankan, repository PHP (`ppa:ondrej/php` di Ubuntu atau `packages.sury.org/php` di Debian) sudah aktif sehingga cukup jalankan:
   ```sh
-  apt install -y software-properties-common
-  add-apt-repository -y ppa:ondrej/php
   apt update
   apt install -y php8.2-fpm php8.2-cli php8.2-mysql php8.2-mbstring php8.2-xml php8.2-curl php8.2-zip
   systemctl enable --now php8.2-fpm
