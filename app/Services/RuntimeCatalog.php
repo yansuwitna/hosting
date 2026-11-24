@@ -131,4 +131,22 @@ class RuntimeCatalog
 
         return in_array($requested, $allowed, true);
     }
+
+    public function isLocalPortOpen(?int $port): bool
+    {
+        if ($port === null || $port < 1 || $port > 65535) {
+            return false;
+        }
+
+        foreach (["tcp://127.0.0.1:{$port}", "tcp://[::1]:{$port}"] as $target) {
+            $socket = @stream_socket_client($target, $errno, $errstr, 0.2);
+            if (is_resource($socket)) {
+                fclose($socket);
+
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

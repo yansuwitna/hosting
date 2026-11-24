@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 class DomainManagementController extends Controller
@@ -21,10 +22,23 @@ class DomainManagementController extends Controller
     public function index(Request $request, RuntimeCatalog $runtimes): Response
     {
         $user = $request->user('portal');
+        $domains = HostingDomain::query()
+            ->where('username', $user->username)
+            ->latest()
+            ->get()
+            ->map(function (HostingDomain $domain) use ($runtimes): array {
+                $data = $domain->toArray();
+                $data['port_running'] = $domain->runtime === 'node' && $domain->node_port
+                    ? $runtimes->isLocalPortOpen((int) $domain->node_port)
+                    : null;
+
+                return $data;
+            })
+            ->values();
 
         return Inertia::render('Portal/Domains', [
             'user' => $user->only('username', 'nama', 'email', 'status'),
-            'domains' => HostingDomain::query()->where('username', $user->username)->latest()->get(),
+            'domains' => $domains,
             'rootDomains' => config('hosting.root_domains', []),
             'domainQuota' => $user->hostingSettings?->domain_quota ?? 0,
             'publicHtmlRoot' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html',
@@ -276,5 +290,60 @@ class DomainManagementController extends Controller
 
             return back()->withErrors(['domain' => 'Restart Node.js gagal: '.$exception->getMessage()]);
         }
+    }
+
+    public function restartStream(Request $request, int $domain, HostingProvisioner $provisioner): StreamedResponse|JsonResponse
+    {
+        $user = $request->user('portal');
+        $resource = HostingDomain::query()->where('username', $user->username)->findOrFail($domain);
+        if ($resource->runtime !== 'node') {
+            return response()->json(['ok' => false, 'message' => 'Restart aplikasi hanya berlaku untuk website dengan runtime Node.js.'], 422);
+        }
+
+        $username = $user->username;
+        $domainId = (int) $resource->id;
+        $domainName = $resource->subdomain.'.'.$resource->root_domain;
+        $nodePort = $resource->node_port ? (int) $resource->node_port : null;
+
+        if ($request->hasSession()) {
+            $request->session()->save();
+        }
+
+        return response()->stream(function () use ($provisioner, $username, $domainId, $domainName, $nodePort): void {
+            set_time_limit(45);
+            ignore_user_abort(false);
+            @ini_set('zlib.output_compression', '0');
+            @ini_set('implicit_flush', '1');
+            while (ob_get_level() > 0) {
+                @ob_end_flush();
+            }
+
+            $emit = static function (array $payload): void {
+                echo json_encode($payload, JSON_UNESCAPED_UNICODE)."\n";
+                @flush();
+            };
+
+            try {
+                $provisioner->stream([
+                    'action' => 'restart_domain_stream',
+                    'username' => $username,
+                    'domain_id' => $domainId,
+                    'domain' => $domainName,
+                    'node_port' => $nodePort,
+                ], function (array $event) use ($emit): void {
+                    $emit($event);
+                }, 40);
+            } catch (Throwable $exception) {
+                report($exception);
+                $emit([
+                    'type' => 'error',
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+        }, 200, [
+            'Content-Type' => 'application/x-ndjson; charset=utf-8',
+            'Cache-Control' => 'no-cache, no-store, no-transform',
+            'X-Accel-Buffering' => 'no',
+        ]);
     }
 }

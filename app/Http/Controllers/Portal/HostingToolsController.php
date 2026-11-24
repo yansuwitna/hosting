@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Portal;
 use App\Http\Controllers\Controller;
 use App\Models\HostingDatabase;
 use App\Models\HostingDatabaseAccount;
+use App\Services\RuntimeCatalog;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -77,6 +78,19 @@ class HostingToolsController extends Controller
         return Inertia::render('Portal/Terminal', [
             'user' => $request->user('portal')->only('username', 'nama', 'email', 'status'),
             'terminalReady' => false,
+        ]);
+    }
+
+    public function guide(Request $request, RuntimeCatalog $runtimes): Response
+    {
+        $user = $request->user('portal');
+
+        return Inertia::render('Portal/Guide', [
+            'user' => $user->only('username', 'nama', 'email', 'status'),
+            'domain' => config('hosting.domain', 'tkj-smkn1abang.my.id'),
+            'phpMyAdminUrl' => config('hosting.phpmyadmin_url'),
+            'publicHtmlRoot' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html',
+            'availableRuntimes' => $runtimes->available(),
         ]);
     }
 }

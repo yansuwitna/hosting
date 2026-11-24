@@ -59,6 +59,7 @@ Route::middleware('auth:portal')->group(function () {
         Route::post('/domains', [DomainManagementController::class, 'store'])->name('domains.store');
         Route::put('/domains/{domain}', [DomainManagementController::class, 'update'])->whereNumber('domain')->name('domains.update');
         Route::post('/domains/{domain}/restart', [DomainManagementController::class, 'restart'])->whereNumber('domain')->name('domains.restart');
+        Route::post('/domains/{domain}/restart-stream', [DomainManagementController::class, 'restartStream'])->whereNumber('domain')->name('domains.restart-stream');
         Route::delete('/domains/{domain}', [DomainManagementController::class, 'destroy'])->whereNumber('domain')->name('domains.destroy');
         Route::get('/databases', [DatabaseManagementController::class, 'index'])->name('databases');
         Route::post('/databases', [DatabaseManagementController::class, 'store'])->name('databases.store');
@@ -83,11 +84,13 @@ Route::middleware('auth:portal')->group(function () {
         Route::post('/files/transfer', [FileManagerController::class, 'transfer'])->name('files.transfer');
         Route::get('/terminal', [TerminalController::class, 'index'])->name('terminal');
         Route::post('/terminal/exec', [TerminalController::class, 'exec'])->middleware('throttle:30,1')->name('terminal.exec');
+        Route::post('/terminal/stream', [TerminalController::class, 'stream'])->middleware('throttle:30,1')->name('terminal.stream');
         Route::get('/cronjobs', [CronJobController::class, 'index'])->name('cronjobs');
         Route::post('/cronjobs', [CronJobController::class, 'store'])->name('cronjobs.store');
         Route::put('/cronjobs/{cronJob}', [CronJobController::class, 'update'])->whereNumber('cronJob')->name('cronjobs.update');
         Route::post('/cronjobs/{cronJob}/run', [CronJobController::class, 'runNow'])->whereNumber('cronJob')->middleware('throttle:15,1')->name('cronjobs.run');
         Route::delete('/cronjobs/{cronJob}', [CronJobController::class, 'destroy'])->whereNumber('cronJob')->name('cronjobs.destroy');
+        Route::get('/panduan', [HostingToolsController::class, 'guide'])->name('guide');
         Route::get('/github', [GitHubController::class, 'index'])->name('github');
         Route::post('/github', [GitHubController::class, 'store'])->name('github.store');
         Route::post('/github/ssh-key', [GitHubController::class, 'saveSshKey'])->name('github.ssh-key.save');

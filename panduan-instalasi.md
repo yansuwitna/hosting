@@ -23,12 +23,16 @@ cd /root/app
 ./scripts/install-dependencies.sh
 ```
 
-Skrip memasang PHP 8.3/FPM dan ekstensi yang diperlukan, Composer, `git`, `acl`, `rsync`, MariaDB, Nginx, `cloudflared`, serta Node.js 24 LTS dan npm. Skrip menambahkan repository NodeSource dan Cloudflare dengan signing key; periksa isi skrip sebelum menjalankannya.
+Skrip otomatis memasang **multi-versi PHP (8.1, 8.2, 8.3, 8.4)** via PPA `ondrej/php` (dengan default CLI pada PHP 8.3), **multi-versi Node.js (20 LTS, 22 LTS di `/opt/node-*`, dan 24 LTS default sistem)**, Composer, `git`, `openssh-client`, `cron`, `acl`, `rsync`, MariaDB, Nginx, dan `cloudflared`. Jika ingin memilih versi tertentu saja saat instalasi, Anda bisa mengisi variabel environment sebelum menjalankan skrip, misalnya:
+
+```sh
+PHP_VERSIONS="8.2 8.3 8.4" NODE_EXTRA_MAJORS="20 22" ./scripts/install-dependencies.sh
+```
 
 Periksa bahwa layanan aktif:
 
 ```sh
-systemctl status mariadb nginx php8.3-fpm
+systemctl status mariadb nginx cron php8.1-fpm php8.2-fpm php8.3-fpm php8.4-fpm
 ```
 
 Jika systemd tidak berjalan di LXC, hentikan proses instalasi di sini dan benahi konfigurasi LXC. Worker provisioning membutuhkan systemd untuk memuat ulang Nginx dan PHP-FPM.
@@ -549,3 +553,22 @@ Setelah DNS/Tunnel aktif, buka `https://DOMAIN_ANDA/login`. Masuk dengan admin y
 - Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
 
 Jangan membuka pendaftaran umum tanpa verifikasi admin pada satu LXC bersama.
+
+## 15. Ringkasan cepat pindah ke VPS & domain lain
+
+Anda **tidak perlu mengubah kode PHP, Vue, maupun Python** saat memasang proyek ini pada VPS baru dengan domain baru (misalnya `hostingku.my.id`). Cukup sesuaikan **5 file konfigurasi** berikut:
+
+| No | File di VPS Baru | Yang Diganti ke `DOMAIN_ANDA` |
+|---|---|---|
+| 1 | `/var/www/hosting-panel/.env` | `APP_URL=https://DOMAIN_ANDA`, `HOSTING_DOMAIN=DOMAIN_ANDA`, `HOSTING_ROOT_DOMAINS=DOMAIN_ANDA`, `PHPMYADMIN_URL=https://db.DOMAIN_ANDA`, `SESSION_DOMAIN=.DOMAIN_ANDA` |
+| 2 | `/etc/nginx/sites-available/hosting-panel.conf` | `server_name DOMAIN_ANDA panel.DOMAIN_ANDA;`, `root /var/www/hosting-panel/public;` |
+| 3 | `/etc/nginx/sites-available/db.DOMAIN_ANDA.conf` | Salin dari `provisioner/phpmyadmin.conf` lalu jalankan `sed -i 's/tkj-smkn1abang\.my\.id/DOMAIN_ANDA/g' /etc/nginx/sites-available/db.DOMAIN_ANDA.conf` *(file PHP SSO tidak perlu diedit)* |
+| 4 | `/etc/systemd/system/hosting-provisioner.service` | `Environment=HOSTING_DOMAIN=DOMAIN_ANDA` dan `Environment=HOSTING_ENV_FILE=/var/www/hosting-panel/.env` |
+| 5 | `/etc/cloudflared/config.yml` & DNS Cloudflare | Route DNS & ingress untuk `DOMAIN_ANDA` dan `*.DOMAIN_ANDA` ke `http://127.0.0.1:8000` |
+
+### Opsi VPS dengan IP publik langsung (tanpa Cloudflare Tunnel)
+
+Jika VPS baru memiliki IP publik langsung dan Anda tidak memakai `cloudflared`:
+1. Arahkan DNS `A` record untuk `@` (`DOMAIN_ANDA`) dan `*` (`*.DOMAIN_ANDA`) ke IP publik VPS.
+2. Pada `hosting-default.conf`, `hosting-panel.conf`, `db.DOMAIN_ANDA.conf`, serta `worker.py` (`listen 127.0.0.1:8000;`), ganti port ke `listen 80;` (atau pasang reverse proxy TLS di port `443` dengan Certbot wildcard SSL yang meneruskan ke `http://127.0.0.1:8000` — opsi reverse proxy `443 -> 127.0.0.1:8000` paling direkomendasikan karena **tidak perlu mengubah `worker.py` maupun template vhost**!).
+3. Pastikan HTTPS aktif agar cookie `SESSION_SECURE_COOKIE=true` dan SSO phpMyAdmin (`HostingPanelPmaSSO`) berfungsi normal di browser.

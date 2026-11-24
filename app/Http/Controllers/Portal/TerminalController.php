@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 class TerminalController extends Controller
@@ -83,6 +84,74 @@ class TerminalController extends Controller
                 'message' => $exception->getMessage(),
             ], 422);
         }
+    }
+
+    public function stream(Request $request, HostingProvisioner $provisioner): StreamedResponse|JsonResponse
+    {
+        $data = $request->validate([
+            'command' => ['required', 'string', 'max:1000'],
+            'cwd' => ['nullable', 'string', 'max:240'],
+        ]);
+
+        $command = trim($data['command']);
+        if ($command === '' || str_contains($command, "\0")) {
+            return response()->json(['ok' => false, 'message' => 'Perintah tidak valid.'], 422);
+        }
+
+        $user = $request->user('portal');
+        $username = $user->username;
+        $cwd = trim((string) ($data['cwd'] ?? ''), '/');
+
+        // Release session lock early so other tabs/requests aren't blocked during long builds
+        if ($request->hasSession()) {
+            $request->session()->save();
+        }
+
+        HostingActivity::query()->create([
+            'username' => $username,
+            'aktivitas' => 'terminal_command',
+            'deskripsi' => Str::limit('Terminal: '.$command, 240),
+        ]);
+
+        return response()->stream(function () use ($provisioner, $username, $cwd, $command): void {
+            set_time_limit(195);
+            ignore_user_abort(false);
+            if (function_exists('apache_setenv')) {
+                @apache_setenv('no-gzip', '1');
+            }
+            @ini_set('zlib.output_compression', '0');
+            @ini_set('implicit_flush', '1');
+            while (ob_get_level() > 0) {
+                @ob_end_flush();
+            }
+
+            $emit = static function (array $payload): void {
+                echo json_encode($payload, JSON_UNESCAPED_UNICODE)."\n";
+                @flush();
+            };
+
+            try {
+                $provisioner->stream([
+                    'action' => 'terminal_stream',
+                    'username' => $username,
+                    'cwd' => $cwd,
+                    'command' => $command,
+                    'timeout' => 180,
+                ], function (array $event) use ($emit): void {
+                    $emit($event);
+                });
+            } catch (Throwable $exception) {
+                report($exception);
+                $emit([
+                    'type' => 'error',
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+        }, 200, [
+            'Content-Type' => 'application/x-ndjson; charset=utf-8',
+            'Cache-Control' => 'no-cache, no-store, no-transform',
+            'X-Accel-Buffering' => 'no',
+        ]);
     }
 
     private function flattenFolders(array $nodes): array

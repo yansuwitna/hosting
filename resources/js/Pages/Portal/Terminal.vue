@@ -1,7 +1,7 @@
 <script setup>
 import { nextTick, onMounted, ref } from 'vue';
 import { Head } from '@inertiajs/vue3';
-import { Check, Copy, Eraser, Folder, LoaderCircle, Play, ShieldCheck, TerminalSquare, Zap } from '@lucide/vue';
+import { Check, Copy, Eraser, Folder, LoaderCircle, Play, ShieldCheck, Square, TerminalSquare, Zap } from '@lucide/vue';
 import PortalLayout from '../../Layouts/PortalLayout.vue';
 
 const props = defineProps({
@@ -20,11 +20,18 @@ const inputEl = ref(null);
 const scrollEl = ref(null);
 const commandHistory = ref([]);
 const historyPos = ref(-1);
+let activeAbortController = null;
+
+function stopRunning() {
+    if (activeAbortController) {
+        activeAbortController.abort();
+    }
+}
 
 const entries = ref([
     {
         type: 'system',
-        text: `Hostpanel Web Terminal aktif untuk @${props.user.username}. Direktori kerja dibatasi di dalam public_html.\nTips: gunakan dropdown folder atau ketik "cd <folder>", lalu jalankan composer update, npm run build, php artisan migrate, dll.`,
+        text: `Hostpanel Web Terminal (Real-Time Stream) aktif untuk @${props.user.username}. Direktori kerja dibatasi di dalam public_html.\nTips: pilih folder atau ketik "cd <folder>", lalu jalankan composer update, npm run build, php artisan migrate, dll.`,
     },
 ]);
 
@@ -62,7 +69,8 @@ async function execute(cmdOverride = null) {
     historyPos.value = -1;
 
     const currentPrompt = `${props.user.username}@hosting:${promptPath()}$`;
-    const entry = {
+    const entryIndex = entries.value.length;
+    entries.value.push({
         type: 'command',
         prompt: currentPrompt,
         command: raw,
@@ -70,37 +78,90 @@ async function execute(cmdOverride = null) {
         exitCode: null,
         durationMs: null,
         pending: true,
-    };
-    entries.value.push(entry);
+    });
+    const entry = entries.value[entryIndex];
+
     running.value = true;
+    activeAbortController = new AbortController();
     await scrollToBottom();
 
     try {
-        const response = await fetch('/akun/terminal/exec', {
+        const response = await fetch('/akun/terminal/stream', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                Accept: 'application/json',
+                Accept: 'application/x-ndjson, application/json',
                 'X-XSRF-TOKEN': csrfToken(),
             },
             body: JSON.stringify({ command: raw, cwd: cwd.value }),
+            signal: activeAbortController.signal,
         });
-        const data = await response.json();
-        if (!response.ok || !data.ok) {
-            entry.output = data.message || 'Perintah gagal dijalankan.';
+
+        if (!response.ok || !response.body) {
+            const errData = await response.json().catch(() => ({}));
+            entry.output = errData.message || `Perintah gagal dijalankan (HTTP ${response.status}).`;
             entry.exitCode = 1;
-        } else {
-            entry.output = data.output || '';
-            entry.exitCode = data.exit_code;
-            entry.durationMs = data.duration_ms;
-            if (typeof data.cwd === 'string') {
-                cwd.value = data.cwd;
+            return;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finished = false;
+
+        const handleLine = (line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return;
+            let event;
+            try {
+                event = JSON.parse(trimmed);
+            } catch {
+                return;
+            }
+            if (event.type === 'chunk' && typeof event.data === 'string') {
+                entry.output += event.data;
+                scrollToBottom();
+            } else if (event.type === 'done') {
+                finished = true;
+                entry.exitCode = typeof event.exit_code === 'number' ? event.exit_code : 0;
+                entry.durationMs = typeof event.duration_ms === 'number' ? event.duration_ms : null;
+                if (typeof event.cwd === 'string') {
+                    cwd.value = event.cwd;
+                }
+            } else if (event.type === 'error') {
+                finished = true;
+                entry.output += (entry.output ? '\n' : '') + (event.message || 'Terjadi kesalahan saat menjalankan perintah.');
+                entry.exitCode = 1;
+            }
+        };
+
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+                handleLine(line);
             }
         }
+
+        if (buffer.trim()) {
+            handleLine(buffer);
+        }
+        if (!finished && entry.exitCode === null) {
+            entry.exitCode = 0;
+        }
     } catch (error) {
-        entry.output = `Koneksi gagal atau timeout: ${error.message}`;
-        entry.exitCode = 1;
+        if (error?.name === 'AbortError') {
+            entry.output += (entry.output ? '\n' : '') + '[Proses dihentikan oleh pengguna]';
+            entry.exitCode = 130;
+        } else {
+            entry.output += (entry.output ? '\n' : '') + `Koneksi gagal atau terputus: ${error.message}`;
+            entry.exitCode = 1;
+        }
     } finally {
+        activeAbortController = null;
         entry.pending = false;
         running.value = false;
         await scrollToBottom();
@@ -354,8 +415,11 @@ onMounted(() => inputEl.value?.focus());
                         class="min-w-0 flex-1 bg-transparent font-mono text-xs text-white placeholder-slate-500 outline-none disabled:opacity-50"
                         @keydown="onKeydown"
                     />
-                    <button type="submit" :disabled="running || !commandInput.trim()" class="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-40">
-                        <LoaderCircle v-if="running" :size="13" class="animate-spin" /><Play v-else :size="13" />Jalankan
+                    <button v-if="running" type="button" class="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-[11px] font-semibold text-white hover:bg-rose-500" @click="stopRunning">
+                        <Square :size="12" />Hentikan
+                    </button>
+                    <button v-else type="submit" :disabled="!commandInput.trim()" class="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-40">
+                        <Play :size="13" />Jalankan
                     </button>
                 </form>
 

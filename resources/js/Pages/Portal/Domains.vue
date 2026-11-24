@@ -1,7 +1,7 @@
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { Head, router, useForm } from '@inertiajs/vue3';
-import { Activity, Check, Cpu, ExternalLink, Globe, LoaderCircle, Pencil, Plus, RotateCw, Save, Server, ShieldCheck, Trash2, TriangleAlert, X } from '@lucide/vue';
+import { Activity, Check, Copy, Cpu, ExternalLink, Globe, LoaderCircle, Pencil, Plus, RotateCw, Save, Server, ShieldCheck, TerminalSquare, Trash2, TriangleAlert, X } from '@lucide/vue';
 import PortalLayout from '../../Layouts/PortalLayout.vue';
 
 const props = defineProps({
@@ -34,6 +34,11 @@ const available = ref('idle');
 const deleteId = ref(null);
 const editId = ref(null);
 const restartingId = ref(null);
+const restartModal = ref(null);
+const restartLogEl = ref(null);
+const restartCopied = ref(false);
+const portStatusOverrides = ref({});
+let restartAbortController = null;
 const checking = ref(false);
 let checkTimer;
 
@@ -97,10 +102,150 @@ function saveEdit() {
     editForm.put(`/akun/domains/${editId.value}`, { preserveScroll: true, onSuccess: () => (editId.value = null) });
 }
 
-function restartNode(domain) {
-    if (restartingId.value) return;
+function csrfToken() {
+    const match = document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : '';
+}
+
+function stripAnsi(text) {
+    return String(text || '')
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\r(?!\n)/g, '\n');
+}
+
+async function scrollRestartLog() {
+    await nextTick();
+    if (restartLogEl.value) {
+        restartLogEl.value.scrollTop = restartLogEl.value.scrollHeight;
+    }
+}
+
+function closeRestartModal() {
+    if (restartAbortController) {
+        restartAbortController.abort();
+        restartAbortController = null;
+    }
+    restartModal.value = null;
+    restartingId.value = null;
+}
+
+function copyRestartLog() {
+    if (!restartModal.value?.logs) return;
+    navigator.clipboard?.writeText(restartModal.value.logs).then(() => {
+        restartCopied.value = true;
+        setTimeout(() => (restartCopied.value = false), 1500);
+    });
+}
+
+async function restartNode(domain) {
+    if (restartAbortController) {
+        restartAbortController.abort();
+    }
     restartingId.value = domain.id;
-    router.post(`/akun/domains/${domain.id}/restart`, {}, { preserveScroll: true, onFinish: () => (restartingId.value = null) });
+    restartModal.value = {
+        domain,
+        state: 'restarting',
+        message: 'Menghubungkan ke server & merestart service Node.js…',
+        logs: '',
+        activeState: 'activating',
+        subState: 'start',
+        port: domain.node_port || null,
+        portOpen: false,
+        durationMs: null,
+        done: false,
+    };
+
+    restartAbortController = new AbortController();
+
+    try {
+        const response = await fetch(`/akun/domains/${domain.id}/restart-stream`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/x-ndjson, application/json',
+                'X-XSRF-TOKEN': csrfToken(),
+            },
+            body: JSON.stringify({}),
+            signal: restartAbortController.signal,
+        });
+
+        if (!response.ok || !response.body) {
+            const err = await response.json().catch(() => ({}));
+            if (restartModal.value) {
+                restartModal.value.state = 'failed';
+                restartModal.value.message = err.message || `Gagal merestart (HTTP ${response.status}).`;
+                restartModal.value.done = true;
+            }
+            return;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const handleLine = (line) => {
+            const trimmed = line.trim();
+            if (!trimmed || !restartModal.value) return;
+            let event;
+            try {
+                event = JSON.parse(trimmed);
+            } catch {
+                return;
+            }
+            if (event.type === 'chunk' && typeof event.data === 'string') {
+                restartModal.value.logs += stripAnsi(event.data);
+                scrollRestartLog();
+            } else if (event.type === 'status') {
+                if (event.state) restartModal.value.state = event.state;
+                if (event.message) restartModal.value.message = event.message;
+            } else if (event.type === 'done') {
+                restartModal.value.done = true;
+                restartModal.value.state = event.ok ? 'running' : 'failed';
+                restartModal.value.activeState = event.active_state || 'unknown';
+                restartModal.value.subState = event.sub_state || '';
+                restartModal.value.port = event.port ?? restartModal.value.port;
+                restartModal.value.portOpen = Boolean(event.port_open);
+                restartModal.value.durationMs = typeof event.duration_ms === 'number' ? event.duration_ms : null;
+                portStatusOverrides.value = {
+                    ...portStatusOverrides.value,
+                    [domain.id]: Boolean(event.port_open),
+                };
+                if (event.message) restartModal.value.message = event.message;
+                scrollRestartLog();
+            } else if (event.type === 'error') {
+                restartModal.value.done = true;
+                restartModal.value.state = 'failed';
+                restartModal.value.message = event.message || 'Terjadi kesalahan saat merestart.';
+                restartModal.value.logs += `\n[ERROR] ${restartModal.value.message}\n`;
+                scrollRestartLog();
+            }
+        };
+
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+                handleLine(line);
+            }
+        }
+        if (buffer.trim()) handleLine(buffer);
+        if (restartModal.value && !restartModal.value.done) {
+            restartModal.value.done = true;
+        }
+    } catch (error) {
+        if (error?.name !== 'AbortError' && restartModal.value) {
+            restartModal.value.state = 'failed';
+            restartModal.value.done = true;
+            restartModal.value.message = `Koneksi stream terputus: ${error.message}`;
+        }
+    } finally {
+        restartAbortController = null;
+        restartingId.value = null;
+    }
 }
 
 function removeDomain() {
@@ -112,6 +257,13 @@ function runtimeLabel(domain) {
     if (domain.runtime === 'node') return `Node.js${domain.runtime_version ? ' ' + domain.runtime_version : ''}`;
     if (domain.runtime === 'static') return 'Statis';
     return `PHP${domain.runtime_version ? ' ' + domain.runtime_version : ''}`;
+}
+
+function isPortRunning(domain) {
+    if (Object.prototype.hasOwnProperty.call(portStatusOverrides.value, domain.id)) {
+        return portStatusOverrides.value[domain.id];
+    }
+    return Boolean(domain.port_running);
 }
 </script>
 
@@ -240,7 +392,17 @@ function runtimeLabel(domain) {
                                 >
                                     <Cpu :size="11" />{{ runtimeLabel(domain) }}
                                 </span>
-                                <span v-if="domain.runtime === 'node' && domain.node_port" class="rounded-full bg-slate-100 px-2 py-1 font-mono text-[9px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">:{{ domain.node_port }}</span>
+                                <span
+                                    v-if="domain.runtime === 'node' && domain.node_port"
+                                    :title="isPortRunning(domain) ? `Port ${domain.node_port} sedang berjalan (LISTEN)` : `Port ${domain.node_port} belum berjalan`"
+                                    class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[9px] font-semibold"
+                                    :class="isPortRunning(domain)
+                                        ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30'
+                                        : 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30'"
+                                >
+                                    <span class="h-1.5 w-1.5 rounded-full" :class="isPortRunning(domain) ? 'bg-emerald-500' : 'bg-rose-500'" />
+                                    :{{ domain.node_port }}
+                                </span>
                                 <span class="rounded-full px-2.5 py-1 text-[9px] font-semibold" :class="domain.status === 'active' ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300' : domain.status === 'failed' ? 'bg-rose-50 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300' : 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300'">{{ domain.status }}</span>
                                 <button class="grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/10" :title="`Ubah folder & runtime ${domain.subdomain}`" @click="openEdit(domain)"><Pencil :size="15" /></button>
                                 <button class="grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/10" :title="`Hapus ${domain.subdomain}`" @click="deleteId = domain.id"><Trash2 :size="15" /></button>
@@ -309,6 +471,76 @@ function runtimeLabel(domain) {
                     </button>
                 </div>
             </form>
+        </div>
+
+        <!-- Real-Time Restart App Modal -->
+        <div v-if="restartModal" class="fixed inset-0 z-[75] grid place-items-center bg-slate-950/65 p-3 backdrop-blur-sm sm:p-5">
+            <section class="flex h-[min(86vh,680px)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-950 shadow-2xl">
+                <header class="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-slate-900 px-5 py-3.5">
+                    <div class="flex min-w-0 items-center gap-3">
+                        <span
+                            class="grid h-9 w-9 shrink-0 place-items-center rounded-xl"
+                            :class="restartModal.state === 'running'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : restartModal.state === 'failed'
+                                    ? 'bg-rose-500/15 text-rose-300'
+                                    : 'bg-amber-500/15 text-amber-300'"
+                        >
+                            <LoaderCircle v-if="!restartModal.done" :size="18" class="animate-spin" />
+                            <Check v-else-if="restartModal.state === 'running'" :size="18" />
+                            <TriangleAlert v-else :size="18" />
+                        </span>
+                        <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <h3 class="truncate text-sm font-semibold text-white">Restart Node.js — {{ restartModal.domain.subdomain }}.{{ restartModal.domain.root_domain }}</h3>
+                                <span v-if="restartModal.port" class="rounded bg-white/10 px-2 py-0.5 font-mono text-[10px] text-sky-300">Port {{ restartModal.port }}</span>
+                            </div>
+                            <p class="mt-0.5 text-[11px]" :class="restartModal.state === 'running' ? 'text-emerald-300' : restartModal.state === 'failed' ? 'text-rose-300' : 'text-amber-200'">
+                                {{ restartModal.message }}
+                            </p>
+                        </div>
+                    </div>
+                    <button type="button" class="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white" @click="closeRestartModal">
+                        <X :size="17" />
+                    </button>
+                </header>
+
+                <!-- Status Strip -->
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/60 px-5 py-2 text-[11px]">
+                    <div class="flex flex-wrap items-center gap-3">
+                        <span class="inline-flex items-center gap-1.5 text-slate-300">
+                            <TerminalSquare :size="13" class="text-indigo-400" />
+                            Service: <strong class="font-mono" :class="restartModal.activeState === 'active' ? 'text-emerald-300' : restartModal.state === 'failed' ? 'text-rose-300' : 'text-amber-300'">{{ restartModal.activeState }}{{ restartModal.subState ? ` (${restartModal.subState})` : '' }}</strong>
+                        </span>
+                        <span v-if="restartModal.port" class="inline-flex items-center gap-1.5 text-slate-300">
+                            Port {{ restartModal.port }}:
+                            <strong class="font-mono" :class="restartModal.portOpen ? 'text-emerald-300' : 'text-rose-300'">{{ restartModal.portOpen ? 'LISTEN' : (restartModal.done ? 'TIDAK TERBUKA' : 'Menunggu…') }}</strong>
+                        </span>
+                    </div>
+                    <span v-if="restartModal.durationMs !== null" class="font-mono text-[10px] text-slate-400">{{ (restartModal.durationMs / 1000).toFixed(2) }}s</span>
+                </div>
+
+                <!-- Live Streaming Log Output -->
+                <pre ref="restartLogEl" class="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words bg-slate-950 p-4 font-mono text-[11px] leading-5 text-slate-200">{{ restartModal.logs || 'Menunggu output log dari service Node.js…' }}</pre>
+
+                <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-slate-900 px-5 py-3">
+                    <button type="button" :disabled="!restartModal.logs" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/15 px-3 text-[11px] font-semibold text-slate-200 hover:bg-white/10 disabled:opacity-40" @click="copyRestartLog">
+                        <Check v-if="restartCopied" :size="13" class="text-emerald-400" /><Copy v-else :size="13" />
+                        {{ restartCopied ? 'Log Disalin!' : 'Salin Log' }}
+                    </button>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <a v-if="restartModal.state === 'running'" :href="`https://${restartModal.domain.subdomain}.${restartModal.domain.root_domain}`" target="_blank" rel="noopener noreferrer" class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-[11px] font-semibold text-white hover:bg-emerald-500">
+                            <ExternalLink :size="13" />Buka Website
+                        </a>
+                        <button type="button" :disabled="!restartModal.done" class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-40" @click="restartNode(restartModal.domain)">
+                            <RotateCw :size="13" />Restart Ulang
+                        </button>
+                        <button type="button" class="inline-flex h-8 items-center rounded-lg border border-white/15 px-3 text-[11px] font-semibold text-slate-300 hover:bg-white/10" @click="closeRestartModal">
+                            Tutup
+                        </button>
+                    </div>
+                </footer>
+            </section>
         </div>
 
         <!-- Delete Confirmation Modal -->

@@ -8,6 +8,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import shlex
 import shutil
 import socket
@@ -765,9 +766,9 @@ Environment=PATH={node_bin_dir}:/usr/local/bin:/usr/bin:/bin
 ExecStart={runner}
 Restart=on-failure
 RestartSec=5
-MemoryMax=256M
-TasksMax=64
-CPUQuota=50%
+MemoryMax=512M
+TasksMax=256
+CPUQuota=80%
 NoNewPrivileges=true
 PrivateTmp=true
 
@@ -1042,6 +1043,174 @@ def restart_domain(payload):
         raise ProvisioningError("Node.js service does not belong to this hosting user")
     run(["/usr/bin/systemctl", "restart", node_service_name(domain_id)])
     return {"ok": True, "domain_id": domain_id, "status": "restarted"}
+
+
+def is_local_port_open(port):
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.4)
+    try:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def restart_domain_stream(conn, payload):
+    username = validate_os_username(payload)
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    unit_file = node_service_path(domain_id)
+    if not os.path.isfile(unit_file) or os.path.islink(unit_file):
+        raise ProvisioningError("Node.js service for this domain does not exist")
+    with open(unit_file, encoding="utf-8") as f:
+        unit_content = f.read()
+    if f"User={username}\n" not in unit_content:
+        raise ProvisioningError("Node.js service does not belong to this hosting user")
+
+    port = payload.get("node_port")
+    if not isinstance(port, int):
+        m = re.search(r"^Environment=PORT=(\d+)\s*$", unit_content, re.MULTILINE)
+        port = int(m.group(1)) if m else None
+
+    service = node_service_name(domain_id)
+
+    def send_event(obj):
+        conn.sendall(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    send_event({"type": "status", "state": "restarting", "message": f"Menghentikan dan memulai ulang {service}..."})
+    send_event({"type": "chunk", "data": f"==> Restarting {service} (target port: {port or '-'})\n"})
+
+    # Start journalctl -f before triggering restart so we capture every single startup line in real time
+    journal_proc = subprocess.Popen(
+        ["/usr/bin/journalctl", "-u", service, "-f", "-n", "0", "--no-pager", "-o", "short-iso"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+    )
+    jfd = journal_proc.stdout.fileno()
+    started = time.monotonic()
+    client_gone = False
+    port_open = False
+    active_state = "unknown"
+    sub_state = "unknown"
+    restarts_before = 0
+    try:
+        n_str = run(["/usr/bin/systemctl", "show", "-p", "NRestarts", "--value", service])
+        restarts_before = int(n_str) if n_str.isdigit() else 0
+    except ProvisioningError:
+        pass
+
+    try:
+        try:
+            run(["/usr/bin/systemctl", "restart", service])
+        except ProvisioningError as error:
+            send_event({"type": "chunk", "data": f"[ERROR] {error}\n"})
+
+        # Watch live journal logs & check service/port health for up to 12 seconds
+        max_watch = 12.0
+        settle_until = None
+        failed_detected = False
+
+        while True:
+            elapsed = time.monotonic() - started
+            if elapsed >= max_watch:
+                break
+            if settle_until is not None and time.monotonic() >= settle_until:
+                break
+
+            ready, _, _ = select.select([jfd], [], [], 0.35)
+            if ready:
+                raw_bytes = os.read(jfd, 4096)
+                if raw_bytes:
+                    text = raw_bytes.decode("utf-8", errors="replace")
+                    try:
+                        send_event({"type": "chunk", "data": text})
+                    except OSError:
+                        client_gone = True
+                        break
+
+            # Poll systemd status & local TCP port
+            try:
+                props = run([
+                    "/usr/bin/systemctl", "show",
+                    "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts", "-p", "Result",
+                    service,
+                ])
+                kv = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
+                active_state = kv.get("ActiveState", "unknown")
+                sub_state = kv.get("SubState", "unknown")
+                n_restarts = int(kv.get("NRestarts", "0")) if kv.get("NRestarts", "0").isdigit() else 0
+                result_state = kv.get("Result", "")
+            except ProvisioningError:
+                n_restarts = restarts_before
+                result_state = ""
+
+            if port and is_local_port_open(port) and active_state == "active":
+                if not port_open:
+                    port_open = True
+                    try:
+                        send_event({
+                            "type": "status",
+                            "state": "running",
+                            "message": f"Aplikasi aktif dan port {port} berhasil terbuka (LISTEN).",
+                        })
+                    except OSError:
+                        client_gone = True
+                        break
+                    settle_until = min(time.monotonic() + 1.5, started + max_watch)
+            elif (active_state == "failed" or sub_state == "auto-restart"
+                    or (result_state not in {"", "success"} and elapsed > 1.0)
+                    or n_restarts > restarts_before):
+                if not failed_detected:
+                    failed_detected = True
+                    try:
+                        send_event({
+                            "type": "status",
+                            "state": "failed",
+                            "message": f"Aplikasi gagal berjalan ({active_state}/{sub_state}). Periksa log di bawah.",
+                        })
+                    except OSError:
+                        client_gone = True
+                        break
+                    settle_until = min(time.monotonic() + 1.5, started + max_watch)
+    finally:
+        try:
+            journal_proc.terminate()
+            journal_proc.wait(timeout=2)
+        except Exception:
+            try:
+                journal_proc.kill()
+            except Exception:
+                pass
+        try:
+            journal_proc.stdout.close()
+        except Exception:
+            pass
+
+    if client_gone:
+        return
+
+    # Final check (always re-verify port in case the app bound briefly and then crashed)
+    port_open = is_local_port_open(port) if port else False
+    success = (active_state == "active" and (port is None or port_open))
+    send_event({
+        "type": "done",
+        "ok": success,
+        "active_state": active_state,
+        "sub_state": sub_state,
+        "port": port,
+        "port_open": port_open,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "message": (
+            f"Service aktif dan mendengarkan pada port {port}."
+            if success
+            else f"Service belum siap ({active_state}/{sub_state}, port {port}: {'LISTEN' if port_open else 'belum terbuka'}). Periksa log error di atas."
+        ),
+    })
 
 
 def update_domain_root(payload):
@@ -1934,8 +2103,8 @@ def terminal_exec(payload):
 
     marker = f"__HOSTPANEL_CWD_{secrets.token_hex(8)}__"
     wrapper = (
-        "ulimit -u 96 2>/dev/null || true; "
-        "ulimit -f 262144 2>/dev/null || true; "
+        "ulimit -u 512 2>/dev/null || true; "
+        "ulimit -f 524288 2>/dev/null || true; "
         f"cd {shlex.quote(workdir)} || exit 1; "
         f"eval {shlex.quote(command.strip())}; "
         "__hp_rc=$?; "
@@ -1969,9 +2138,9 @@ def terminal_exec(payload):
         f"--uid={username}",
         f"--gid={username}",
         f"--working-directory={workdir}",
-        "-p", "MemoryMax=768M",
-        "-p", "TasksMax=128",
-        "-p", "CPUQuota=80%",
+        "-p", "MemoryMax=1536M",
+        "-p", "TasksMax=512",
+        "-p", "CPUQuota=100%",
         "-p", "NoNewPrivileges=true",
         "-p", "PrivateTmp=true",
         "-p", f"RuntimeMaxSec={timeout_sec}",
@@ -2030,6 +2199,223 @@ def terminal_exec(payload):
     }
 
 
+def terminal_stream(conn, payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    command = payload.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 1000 or "\x00" in command:
+        raise ProvisioningError("invalid terminal command")
+    timeout_sec = payload.get("timeout", 180)
+    if type(timeout_sec) is not int or timeout_sec < 5 or timeout_sec > 180:
+        timeout_sec = 180
+
+    cwd_input = payload.get("cwd") or ""
+    if not isinstance(cwd_input, str):
+        raise ProvisioningError("invalid working directory")
+    account, home, public_html, workdir, clean_rel = resolve_user_public_dir(username, cwd_input)
+    real_pub = os.path.realpath(public_html)
+
+    for cache_dir in (os.path.join(home, ".composer"), os.path.join(home, ".npm"), os.path.join(home, "tmp")):
+        if not os.path.lexists(cache_dir):
+            os.mkdir(cache_dir, 0o700)
+            os.chown(cache_dir, account.pw_uid, account.pw_gid)
+
+    marker = f"__HOSTPANEL_CWD_{secrets.token_hex(8)}__"
+    wrapper = (
+        "ulimit -u 512 2>/dev/null || true; "
+        "ulimit -f 524288 2>/dev/null || true; "
+        f"cd {shlex.quote(workdir)} || exit 1; "
+        f"eval {shlex.quote(command.strip())}; "
+        "__hp_rc=$?; "
+        f"printf '\\n{marker}%s\\n' \"$(pwd -P)\"; "
+        "exit $__hp_rc"
+    )
+    environment = {
+        "HOME": home,
+        "USER": username,
+        "LOGNAME": username,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "CI": "true",
+        "PYTHONUNBUFFERED": "1",
+        "COMPOSER_HOME": os.path.join(home, ".composer"),
+        "COMPOSER_NO_INTERACTION": "1",
+        "COMPOSER_ALLOW_SUPERUSER": "0",
+        "NPM_CONFIG_CACHE": os.path.join(home, ".npm"),
+        "TMPDIR": os.path.join(home, "tmp"),
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    unit_name = f"hosting-term-{username}-{secrets.token_hex(6)}"
+    cmd = [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--pipe",
+        "--wait",
+        "--collect",
+        f"--unit={unit_name}",
+        f"--uid={username}",
+        f"--gid={username}",
+        f"--working-directory={workdir}",
+        "-p", "MemoryMax=1536M",
+        "-p", "TasksMax=512",
+        "-p", "CPUQuota=100%",
+        "-p", "NoNewPrivileges=true",
+        "-p", "PrivateTmp=true",
+        "-p", f"RuntimeMaxSec={timeout_sec}",
+    ]
+    for key, value in environment.items():
+        cmd.extend(["-E", f"{key}={value}"])
+    cmd.extend(["--", "/bin/bash", "-c", wrapper])
+
+    def send_event(obj):
+        conn.sendall(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    started = time.monotonic()
+    deadline = started + timeout_sec + 5
+    last_sent_at = started
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+    )
+    fd = proc.stdout.fileno()
+    pending = ""
+    total_sent = 0
+    max_output = 262_144
+    truncated = False
+    timed_out = False
+    client_gone = False
+    marker_tail = ""
+    found_marker = False
+
+    def split_safe_emit(buf, m):
+        if m in buf:
+            before, after = buf.split(m, 1)
+            return before, "", True, after
+        # Hold back only a trailing substring that could be the start of marker
+        max_check = min(len(buf), len(m) - 1)
+        for length in range(max_check, 0, -1):
+            if m.startswith(buf[-length:]):
+                return buf[:-length], buf[-length:], False, ""
+        return buf, "", False, ""
+
+    try:
+        while True:
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
+            if remaining <= 0:
+                timed_out = True
+                break
+            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
+            if ready:
+                raw_bytes = os.read(fd, 4096)
+                if not raw_bytes:
+                    break
+                text = raw_bytes.decode("utf-8", errors="replace")
+                if found_marker:
+                    marker_tail += text
+                    continue
+                pending += text
+                emit, pending, found_marker, marker_tail = split_safe_emit(pending, marker)
+
+                if emit and not truncated:
+                    if total_sent + len(emit) > max_output:
+                        emit = emit[: max(0, max_output - total_sent)] + "\n... [output dipotong karena melebihi 256 KB]\n"
+                        truncated = True
+                    total_sent += len(emit)
+                    try:
+                        send_event({"type": "chunk", "data": emit})
+                        last_sent_at = time.monotonic()
+                    except OSError:
+                        client_gone = True
+                        break
+            else:
+                if proc.poll() is not None:
+                    break
+                if time.monotonic() - last_sent_at >= 5.0:
+                    try:
+                        send_event({"type": "ping"})
+                        last_sent_at = time.monotonic()
+                    except OSError:
+                        client_gone = True
+                        break
+
+        if not found_marker and pending and not client_gone and not truncated:
+            try:
+                send_event({"type": "chunk", "data": pending})
+            except OSError:
+                client_gone = True
+    finally:
+        if timed_out or client_gone:
+            try:
+                subprocess.run(
+                    ["/usr/bin/systemctl", "stop", f"{unit_name}.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+    if client_gone:
+        return
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if timed_out:
+        send_event({
+            "type": "chunk",
+            "data": f"\nPerintah dihentikan karena melebihi batas waktu {timeout_sec} detik.\n",
+        })
+        send_event({
+            "type": "done",
+            "ok": True,
+            "exit_code": 124,
+            "cwd": clean_rel,
+            "duration_ms": duration_ms,
+        })
+        return
+
+    new_rel = clean_rel
+    if found_marker:
+        reported_pwd = marker_tail.splitlines()[0].strip() if marker_tail else ""
+        if reported_pwd == real_pub:
+            new_rel = ""
+        elif reported_pwd.startswith(real_pub + os.sep):
+            new_rel = reported_pwd[len(real_pub) + 1:]
+        elif reported_pwd:
+            send_event({"type": "chunk", "data": "\n[Info] Direktori kerja dibatasi tetap di dalam public_html.\n"})
+
+    send_event({
+        "type": "done",
+        "ok": True,
+        "exit_code": int(proc.returncode or 0),
+        "cwd": new_rel,
+        "duration_ms": duration_ms,
+    })
+
+
 def process_connection(conn):
     credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", credentials)
@@ -2049,6 +2435,12 @@ def process_connection(conn):
 
     payload = json.loads(raw.decode("utf-8"))
     action = payload.get("action")
+    if action == "terminal_stream":
+        terminal_stream(conn, payload)
+        return
+    if action == "restart_domain_stream":
+        restart_domain_stream(conn, payload)
+        return
     if action == "terminal_exec":
         result = terminal_exec(payload)
     elif action == "sync_cronjobs":

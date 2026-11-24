@@ -49,4 +49,58 @@ class HostingProvisioner
 
         return $result;
     }
+
+    public function stream(array $payload, callable $onEvent, int $timeoutSeconds = 195): void
+    {
+        $socketPath = config('hosting.provisioner_socket');
+        $connection = @stream_socket_client('unix://'.$socketPath, $errorCode, $errorMessage, 3);
+
+        if (! is_resource($connection)) {
+            throw new RuntimeException('Layanan provisioning tidak tersedia.');
+        }
+
+        stream_set_timeout($connection, $timeoutSeconds);
+        $encoded = json_encode($payload, JSON_THROW_ON_ERROR);
+        if (strlen($encoded) > 1_000_000) {
+            fclose($connection);
+            throw new RuntimeException('Permintaan melebihi batas ukuran.');
+        }
+
+        fwrite($connection, $encoded."\n");
+
+        try {
+            while (! feof($connection)) {
+                if (connection_aborted()) {
+                    break;
+                }
+                $line = fgets($connection, 65_536);
+                if ($line === false) {
+                    $meta = stream_get_meta_data($connection);
+                    if ($meta['timed_out']) {
+                        throw new RuntimeException('Koneksi streaming ke worker habis waktu.');
+                    }
+                    break;
+                }
+                $trimmed = trim($line);
+                if ($trimmed === '') {
+                    continue;
+                }
+                $decoded = json_decode($trimmed, true);
+                if (! is_array($decoded)) {
+                    continue;
+                }
+                if (($decoded['ok'] ?? null) === false && ! isset($decoded['type'])) {
+                    throw new RuntimeException(is_string($decoded['error'] ?? null) ? $decoded['error'] : 'Operasi terminal gagal.');
+                }
+                $onEvent($decoded);
+                if (($decoded['type'] ?? null) === 'done') {
+                    break;
+                }
+            }
+        } finally {
+            if (is_resource($connection)) {
+                fclose($connection);
+            }
+        }
+    }
 }
