@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Middleware\EnsurePortalUserIsActive;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\RequirePasswordChange;
 use Illuminate\Auth\AuthenticationException;
@@ -19,7 +20,10 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->validateCsrfTokens(except: ['api/phpmyadmin/sso/consume', 'api/github/webhook/*']);
         $middleware->redirectGuestsTo(fn (Request $request): string => route('login'));
         $middleware->web(append: [HandleInertiaRequests::class]);
-        $middleware->alias(['password.changed' => RequirePasswordChange::class]);
+        $middleware->alias([
+            'password.changed' => RequirePasswordChange::class,
+            'portal.active' => EnsurePortalUserIsActive::class,
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->render(function (AuthenticationException $exception, Request $request) {

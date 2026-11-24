@@ -4,6 +4,8 @@
 import json
 import grp
 import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import pwd
 import re
@@ -2627,6 +2629,446 @@ def terminal_stream(conn, payload):
     })
 
 
+def build_suspended_vhost(username, domain):
+    header = f"# hosting-user: {username}\n# hosting-suspended: true\n"
+    html_body = (
+        "<!doctype html><html lang='id'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Akun Ditangguhkan</title>"
+        "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;"
+        "display:grid;place-items:center;min-height:100vh;margin:0;padding:1.5rem}"
+        ".card{max-width:460px;padding:2rem;border-radius:1rem;background:#1e293b;"
+        "border:1px solid #334155;text-align:center}h1{font-size:1.25rem;margin:0 0 .75rem;color:#fb7185}"
+        "p{font-size:.9rem;line-height:1.6;color:#94a3b8;margin:0}</style></head>"
+        "<body><div class='card'><h1>Akun Hosting Ditangguhkan</h1>"
+        "<p>Layanan untuk situs ini sementara dinonaktifkan oleh administrator. "
+        "Silakan hubungi administrator panel hosting untuk informasi lebih lanjut.</p>"
+        "</div></body></html>"
+    )
+    return header + f"""server {{
+    listen 127.0.0.1:8000;
+    server_name {domain};
+    server_tokens off;
+
+    location / {{
+        default_type text/html;
+        return 503 "{html_body}";
+    }}
+}}
+"""
+
+
+def find_existing_domain_config(domain_id, domain):
+    for filename in (f"{domain}.conf", f"hosting-domain-{domain_id}.conf"):
+        for available, enabled in nginx_candidate_paths(filename):
+            if os.path.isfile(available) and not os.path.islink(available):
+                return available, enabled
+    return None, None
+
+
+def verify_domain_config_owner(available, username, domain):
+    try:
+        with open(available, encoding="utf-8") as config_file:
+            contents = config_file.read()
+    except OSError as error:
+        raise ProvisioningError("could not inspect domain configuration") from error
+    server_names = [line.strip()[12:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("server_name ")]
+    root_lines = [line.strip()[5:].rstrip(";").strip() for line in contents.splitlines() if line.strip().startswith("root ")]
+    user_markers = [line.strip().split(":", 1)[1].strip() for line in contents.splitlines() if line.strip().startswith("# hosting-user:")]
+    public_prefix = public_html_path(username) + "/"
+    owns_by_marker = len(user_markers) == 1 and user_markers[0] == username
+    owns_by_root = len(root_lines) == 1 and root_lines[0].startswith(public_prefix)
+    if len(server_names) != 1 or server_names[0] != domain or not (owns_by_marker or owns_by_root):
+        raise ProvisioningError("domain configuration does not belong to this user")
+
+
+def suspend_user(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    domains = payload.get("domains", [])
+    if not isinstance(domains, list) or len(domains) > 100:
+        raise ProvisioningError("invalid domain list")
+
+    systemctl_bin = system_bin(*SYSTEMCTL_BINS)
+    nginx_changed = False
+    stopped_services = 0
+
+    for entry in domains:
+        if not isinstance(entry, dict):
+            raise ProvisioningError("invalid domain entry")
+        domain_id = entry.get("id")
+        if type(domain_id) is not int or domain_id < 1:
+            raise ProvisioningError("invalid domain id")
+        domain = validate_hosting_domain(entry.get("domain"))
+
+        # Stop & disable Node.js systemd unit if owned by this user
+        unit_file = node_service_path(domain_id)
+        if os.path.isfile(unit_file) and not os.path.islink(unit_file):
+            with open(unit_file, encoding="utf-8") as uf:
+                if f"User={username}\n" in uf.read():
+                    try:
+                        run([systemctl_bin, "disable", "--now", node_service_name(domain_id)])
+                        stopped_services += 1
+                    except ProvisioningError:
+                        pass
+
+        available, _enabled = find_existing_domain_config(domain_id, domain)
+        if available:
+            verify_domain_config_owner(available, username, domain)
+            write_config(available, build_suspended_vhost(username, domain))
+            nginx_changed = True
+
+    # Pause scheduled cron jobs while account is suspended
+    remove_managed_config(f"/etc/cron.d/hosting-{username}")
+
+    if nginx_changed:
+        run([system_bin(*NGINX_BINS), "-t"])
+        run([systemctl_bin, "reload", "nginx"])
+
+    return {
+        "ok": True,
+        "username": username,
+        "suspended_domains": len(domains),
+        "stopped_services": stopped_services,
+        "status": "suspended",
+    }
+
+
+def unsuspend_user(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    domains = payload.get("domains", [])
+    if not isinstance(domains, list) or len(domains) > 100:
+        raise ProvisioningError("invalid domain list")
+
+    account, _home, public_html, _target, _rel = resolve_user_public_dir(username, "")
+    systemctl_bin = system_bin(*SYSTEMCTL_BINS)
+    nginx_changed = False
+    reloaded_php = set()
+    started_services = 0
+
+    for entry in domains:
+        if not isinstance(entry, dict):
+            raise ProvisioningError("invalid domain entry")
+        domain_id = entry.get("id")
+        if type(domain_id) is not int or domain_id < 1:
+            raise ProvisioningError("invalid domain id")
+        domain = validate_hosting_domain(entry.get("domain"))
+        relative_root = entry.get("document_root", "")
+        if (not isinstance(relative_root, str) or len(relative_root) > 180
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
+            raise ProvisioningError("invalid document root")
+        runtime = entry.get("runtime", "php")
+        if runtime not in {"static", "php", "node"}:
+            runtime = "php"
+        requested_version = entry.get("runtime_version")
+        runtime_version, runtime_binary = resolve_runtime_version(runtime, requested_version)
+
+        target_root = os.path.join(public_html, *relative_root.split("/"))
+        if os.path.commonpath([public_html, target_root]) != public_html:
+            raise ProvisioningError("document root escapes public_html")
+
+        fpm_socket = None
+        node_port = None
+        if runtime == "php":
+            _pool_file, fpm_socket, pool_created = create_user_php_pool(username, account, runtime_version)
+            if pool_created:
+                reloaded_php.add(runtime_version)
+        elif runtime == "node":
+            preferred = entry.get("node_port")
+            node_port = allocate_node_port(preferred if isinstance(preferred, int) else None)
+            if os.path.isdir(target_root) and not os.path.islink(target_root):
+                configure_node_service(username, account, domain_id, domain, target_root, runtime_binary, node_port)
+                started_services += 1
+
+        available, enabled = find_existing_domain_config(domain_id, domain)
+        if available:
+            verify_domain_config_owner(available, username, domain)
+        else:
+            available, enabled = nginx_site_paths(f"{domain}.conf")
+            if enabled and not os.path.lexists(enabled):
+                os.symlink(available, enabled)
+
+        vhost = build_domain_vhost(username, domain, target_root, runtime, fpm_socket=fpm_socket, node_port=node_port)
+        write_config(available, vhost)
+        nginx_changed = True
+
+    for php_ver in reloaded_php:
+        run([get_php_runtime(php_ver)["binary"], "-t"])
+        schedule_php_fpm_reload_version(php_ver)
+
+    if nginx_changed:
+        run([system_bin(*NGINX_BINS), "-t"])
+        run([systemctl_bin, "reload", "nginx"])
+
+    # Restore active cron jobs if provided
+    cron_jobs = payload.get("cron_jobs", [])
+    if isinstance(cron_jobs, list):
+        sync_cronjobs({"username": username, "jobs": cron_jobs})
+
+    return {
+        "ok": True,
+        "username": username,
+        "restored_domains": len(domains),
+        "started_services": started_services,
+        "status": "active",
+    }
+
+
+def user_disk_usage(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    public_html = public_html_path(username)
+    files_bytes = 0
+    file_count = 0
+
+    if os.path.isdir(public_html) and not os.path.islink(public_html):
+        stack = [public_html]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                files_bytes += entry.stat(follow_symlinks=False).st_size
+                                file_count += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    database_bytes = 0
+    raw_dbs = payload.get("databases", [])
+    if isinstance(raw_dbs, list) and raw_dbs:
+        database_prefixes = (username.lower() + "_", "hp" + hashlib.sha256(username.encode()).hexdigest()[:8] + "_")
+        valid_dbs = []
+        for name in raw_dbs[:100]:
+            if (isinstance(name, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{2,63}", name)
+                    and name.startswith(database_prefixes)):
+                valid_dbs.append(sql_string(name))
+        if valid_dbs:
+            try:
+                sql = (
+                    "SELECT COALESCE(SUM(data_length + index_length), 0) "
+                    "FROM information_schema.TABLES "
+                    f"WHERE table_schema IN ({', '.join(valid_dbs)});\n"
+                )
+                out = database_sql(sql).strip()
+                if out.isdigit():
+                    database_bytes = int(out)
+            except ProvisioningError:
+                database_bytes = 0
+
+    return {
+        "ok": True,
+        "username": username,
+        "files_bytes": files_bytes,
+        "database_bytes": database_bytes,
+        "total_bytes": files_bytes + database_bytes,
+        "file_count": file_count,
+    }
+
+
+def read_tail_file(path, max_lines=100, max_bytes=262_144):
+    if os.path.islink(path):
+        raise ProvisioningError("log path cannot be a symbolic link")
+    if not os.path.isfile(path):
+        return "", 0
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        if file_size > max_bytes:
+            handle.seek(file_size - max_bytes)
+            raw = handle.read(max_bytes)
+            # Drop partial first line
+            nl = raw.find(b"\n")
+            if nl != -1:
+                raw = raw[nl + 1:]
+        else:
+            raw = handle.read()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max_lines:]), file_size
+
+
+def read_logs(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    source = payload.get("source")
+    if source not in {"php", "cron", "node"}:
+        raise ProvisioningError("invalid log source")
+    lines = payload.get("lines", 100)
+    if type(lines) is not int or lines < 10 or lines > 300:
+        lines = 100
+
+    _account, home, _pub, _target, _rel = resolve_user_public_dir(username, "")
+    logs_dir = os.path.join(home, "logs")
+    if os.path.islink(logs_dir):
+        raise ProvisioningError("logs directory cannot be a symbolic link")
+
+    if source in {"php", "cron"}:
+        filename = "php-error.log" if source == "php" else "cron.log"
+        log_path = os.path.join(logs_dir, filename)
+        content, file_size = read_tail_file(log_path, max_lines=lines)
+        return {
+            "ok": True,
+            "source": source,
+            "content": content,
+            "file_size": file_size,
+            "lines": lines,
+        }
+
+    domain_id = payload.get("domain_id")
+    if type(domain_id) is not int or domain_id < 1:
+        raise ProvisioningError("invalid domain id")
+    unit_file = node_service_path(domain_id)
+    if not os.path.isfile(unit_file) or os.path.islink(unit_file):
+        return {"ok": True, "source": "node", "content": "", "file_size": 0, "lines": lines}
+    with open(unit_file, encoding="utf-8") as uf:
+        if f"User={username}\n" not in uf.read():
+            raise ProvisioningError("Node.js service does not belong to this hosting user")
+
+    service = node_service_name(domain_id)
+    out = run([
+        system_bin(*JOURNALCTL_BINS),
+        "-u", service,
+        "-n", str(lines),
+        "--no-pager",
+        "-o", "short-iso",
+    ])
+    return {
+        "ok": True,
+        "source": "node",
+        "service": service,
+        "content": out[-262_144:],
+        "file_size": len(out.encode("utf-8")),
+        "lines": lines,
+    }
+
+
+def clear_log(payload):
+    username = validate_os_username(payload)
+    if os.geteuid() != 0:
+        raise ProvisioningError("provisioner must run with its configured system privileges")
+    source = payload.get("source")
+    if source not in {"php", "cron"}:
+        raise ProvisioningError("only php and cron logs can be cleared")
+
+    _account, home, _pub, _target, _rel = resolve_user_public_dir(username, "")
+    logs_dir = os.path.join(home, "logs")
+    if os.path.islink(logs_dir):
+        raise ProvisioningError("logs directory cannot be a symbolic link")
+    filename = "php-error.log" if source == "php" else "cron.log"
+    log_path = os.path.join(logs_dir, filename)
+    if os.path.islink(log_path):
+        raise ProvisioningError("log path cannot be a symbolic link")
+    if os.path.isfile(log_path):
+        with open(log_path, "wb") as handle:
+            handle.truncate(0)
+    return {"ok": True, "source": source, "status": "cleared"}
+
+
+def node_info():
+    os_pretty = "Linux"
+    try:
+        with open("/etc/os-release", encoding="utf-8") as osr:
+            for line in osr:
+                if line.startswith("PRETTY_NAME="):
+                    os_pretty = line.split("=", 1)[1].strip().strip("\"'")
+                    break
+    except OSError:
+        pass
+    try:
+        web_user, web_group, _gid = detect_web_identity()
+    except ProvisioningError:
+        web_user, web_group = "unknown", "unknown"
+    try:
+        disk = shutil.disk_usage(PUBLIC_ROOT if os.path.isdir(PUBLIC_ROOT) else "/")
+        disk_total, disk_free = disk.total, disk.free
+    except OSError:
+        disk_total, disk_free = 0, 0
+    try:
+        load_avg = list(os.getloadavg())
+    except OSError:
+        load_avg = [0.0, 0.0, 0.0]
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "os": os_pretty,
+        "web_user": web_user,
+        "web_group": web_group,
+        "nginx_layout": "sites" if uses_nginx_sites_layout() else "confd",
+        "php_versions": sorted(installed_php_versions().keys()),
+        "node_versions": sorted(installed_node_versions().keys(), key=int),
+        "root_domains": sorted(hosting_root_domains()),
+        "disk_total_bytes": disk_total,
+        "disk_free_bytes": disk_free,
+        "load_avg": [round(x, 2) for x in load_avg],
+    }
+
+
+def dispatch_action(payload):
+    action = payload.get("action")
+    if action == "node_info":
+        return node_info()
+    if action == "terminal_exec":
+        return terminal_exec(payload)
+    if action == "sync_cronjobs":
+        return sync_cronjobs(payload)
+    if action == "github_get_ssh_key":
+        return github_get_ssh_key(payload)
+    if action == "github_save_ssh_key":
+        return github_save_ssh_key(payload)
+    if action == "github_generate_ssh_key":
+        return github_generate_ssh_key(payload)
+    if action == "github_delete_ssh_key":
+        return github_delete_ssh_key(payload)
+    if action == "github_clone":
+        return github_clone(payload)
+    if action == "github_pull":
+        return github_pull(payload)
+    if action == "user_disk_usage":
+        return user_disk_usage(payload)
+    if action == "read_logs":
+        return read_logs(payload)
+    if action == "clear_log":
+        return clear_log(payload)
+
+    with SYSTEM_CONFIG_LOCK:
+        if action == "create_account":
+            return create_account(payload)
+        if action == "create_user":
+            return create_hosting_user(payload)
+        if action == "suspend_user":
+            return suspend_user(payload)
+        if action == "unsuspend_user":
+            return unsuspend_user(payload)
+        if action == "create_domain":
+            return create_domain(payload)
+        if action == "delete_domain":
+            return delete_domain(payload)
+        if action == "update_domain_root":
+            return update_domain_root(payload)
+        if action == "restart_domain":
+            return restart_domain(payload)
+        if action == "create_database":
+            return create_hosting_database(payload)
+        if action == "delete_database":
+            return delete_hosting_database(payload)
+        if action == "change_database_password":
+            return change_hosting_database_password(payload)
+        if action == "delete_user":
+            return delete_hosting_user(payload)
+        raise ProvisioningError("unsupported provisioning action")
+
+
 def process_connection(conn):
     credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", credentials)
@@ -2652,47 +3094,121 @@ def process_connection(conn):
     if action == "restart_domain_stream":
         restart_domain_stream(conn, payload)
         return
-    if action == "terminal_exec":
-        result = terminal_exec(payload)
-    elif action == "sync_cronjobs":
-        result = sync_cronjobs(payload)
-    elif action == "github_get_ssh_key":
-        result = github_get_ssh_key(payload)
-    elif action == "github_save_ssh_key":
-        result = github_save_ssh_key(payload)
-    elif action == "github_generate_ssh_key":
-        result = github_generate_ssh_key(payload)
-    elif action == "github_delete_ssh_key":
-        result = github_delete_ssh_key(payload)
-    elif action == "github_clone":
-        result = github_clone(payload)
-    elif action == "github_pull":
-        result = github_pull(payload)
-    else:
-        with SYSTEM_CONFIG_LOCK:
-            if action == "create_account":
-                result = create_account(payload)
-            elif action == "create_user":
-                result = create_hosting_user(payload)
-            elif action == "create_domain":
-                result = create_domain(payload)
-            elif action == "delete_domain":
-                result = delete_domain(payload)
-            elif action == "update_domain_root":
-                result = update_domain_root(payload)
-            elif action == "restart_domain":
-                result = restart_domain(payload)
-            elif action == "create_database":
-                result = create_hosting_database(payload)
-            elif action == "delete_database":
-                result = delete_hosting_database(payload)
-            elif action == "change_database_password":
-                result = change_hosting_database_password(payload)
-            elif action == "delete_user":
-                result = delete_hosting_user(payload)
-            else:
-                raise ProvisioningError("unsupported provisioning action")
+    result = dispatch_action(payload)
     conn.sendall(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
+
+
+class _HttpStreamAdapter:
+    """Adapter exposing sendall() over an HTTP response wfile for NDJSON streaming actions."""
+
+    def __init__(self, wfile):
+        self._wfile = wfile
+
+    def sendall(self, data):
+        self._wfile.write(data)
+        self._wfile.flush()
+
+
+def serve_http_agent(bind_address, api_token):
+    if len(api_token) < 32:
+        raise RuntimeError("PROVISIONER_API_TOKEN must be at least 32 characters for HTTP agent mode.")
+    host, sep, port_str = bind_address.rpartition(":")
+    if not sep or not port_str.isdigit():
+        raise RuntimeError(f"Invalid PROVISIONER_LISTEN_HTTP address: {bind_address} (expected host:port)")
+    port = int(port_str)
+    expected_auth = f"Bearer {api_token}"
+
+    class AgentRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format_str, *args):
+            sys.stderr.write(f"[agent] {self.address_string()} - {format_str % args}\n")
+
+        def _authorized(self):
+            supplied = self.headers.get("Authorization", "")
+            return hmac.compare_digest(supplied, expected_auth)
+
+        def _send_json(self, status_code, body):
+            encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            if not self._authorized():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            if self.path == "/health":
+                self._send_json(200, node_info())
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            if not self._authorized():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            if self.path not in {"/rpc", "/stream"}:
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid content length"})
+                return
+            if content_length < 1 or content_length > MAX_REQUEST:
+                self._send_json(413, {"ok": False, "error": "request too large"})
+                return
+            try:
+                raw = self.rfile.read(content_length)
+                payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("payload must be a JSON object")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid JSON payload"})
+                return
+
+            action = payload.get("action")
+            if self.path == "/stream":
+                if action not in {"terminal_stream", "restart_domain_stream"}:
+                    self._send_json(400, {"ok": False, "error": "unsupported stream action"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                adapter = _HttpStreamAdapter(self.wfile)
+                try:
+                    if action == "terminal_stream":
+                        terminal_stream(adapter, payload)
+                    else:
+                        restart_domain_stream(adapter, payload)
+                except Exception as error:
+                    if not isinstance(error, ProvisioningError):
+                        traceback.print_exc(file=sys.stderr)
+                    msg = str(error) if isinstance(error, ProvisioningError) else "stream failed"
+                    try:
+                        adapter.sendall(json.dumps({"ok": False, "error": msg}).encode("utf-8") + b"\n")
+                    except OSError:
+                        pass
+                return
+
+            try:
+                result = dispatch_action(payload)
+                self._send_json(200, result)
+            except Exception as error:
+                if not isinstance(error, ProvisioningError):
+                    traceback.print_exc(file=sys.stderr)
+                msg = str(error) if isinstance(error, ProvisioningError) else "provisioning failed"
+                self._send_json(422, {"ok": False, "error": msg})
+
+    server = ThreadingHTTPServer((host, port), AgentRequestHandler)
+    server.daemon_threads = True
+    print(f"Hosting remote node agent listening on http://{host}:{port}", file=sys.stderr)
+    server.serve_forever()
 
 
 def handle_client(conn):
@@ -2714,6 +3230,11 @@ def main():
     if os.geteuid() != 0:
         print("The provisioner service must run as root.", file=sys.stderr)
         return 1
+    listen_http = os.environ.get("PROVISIONER_LISTEN_HTTP", "").strip()
+    if listen_http:
+        api_token = os.environ.get("PROVISIONER_API_TOKEN", "").strip()
+        serve_http_agent(listen_http, api_token)
+        return 0
     if os.path.exists(SOCKET_PATH):
         os.unlink(SOCKET_PATH)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -19,7 +19,26 @@ Panduan ini memasang fondasi panel pada **VPS/LXC Linux berbasis `systemd`** (De
 
 Laravel 13 memerlukan PHP 8.3 atau lebih baru. [Persyaratan resmi Laravel](https://laravel.com/framework/docs/13.x/deployment)
 
-## 2. Pasang paket sistem
+## 1.5 Instalasi Cepat 1 Perintah (Direkomendasikan — Semua Distro Linux)
+
+Jika ingin melewati langkah manual bagian 2–11 (berlaku untuk Debian/Ubuntu, RHEL/Rocky/Alma/CentOS/Oracle/Fedora, Arch/Manjaro, maupun openSUSE/SLES), salin proyek ini ke `/root/app` lalu jalankan satu perintah sebagai `root`:
+
+```sh
+cd /root/app
+./scripts/setup-server.sh --domain DOMAIN_ANDA
+```
+
+Skrip `setup-server.sh` otomatis menjalankan:
+1. `install-dependencies.sh` (deteksi distro, PHP-FPM, Node.js multi-versi, Composer 2, MariaDB, Nginx, `cloudflared`, SELinux boolean).
+2. Pembuatan user `hosting-panel`, database MariaDB + password acak kuat, `.env` produksi, build Laravel + Vite, migrasi, dan ACL sesuai user web distro (`www-data`/`nginx`/`http`/`wwwrun`).
+3. Instalasi **phpMyAdmin 5.2+ resmi** ke `/usr/share/phpmyadmin` + Dual-Login SSO & pool PHP-FPM terpisah (`hosting-panel` dan `hosting-phpmyadmin`).
+4. Konfigurasi vhost Nginx (`sites-enabled` di Debian/Ubuntu atau `conf.d` di RHEL/Fedora/Arch/openSUSE), worker provisioning (`hosting-provisioner.service`), pembuatan admin pertama, dan verifikasi otomatis lewat `./scripts/healthcheck.sh`.
+
+Setelah selesai, Anda tinggal melanjutkan ke **Bagian 12 (Hubungkan Cloudflare Tunnel)** (atau memasang reverse proxy HTTPS ke `127.0.0.1:8000` jika memakai IP publik langsung). Untuk pembaruan kode ke depan, cukup jalankan `./scripts/update-app.sh` (atau `./scripts/update-app.sh --git-pull`).
+
+---
+
+## 2. Pasang paket sistem (Manual)
 
 Salin proyek ini ke LXC pada `/root/app`, lalu jalankan skrip sebagai root:
 
@@ -551,10 +570,12 @@ Setelah DNS/Tunnel aktif, buka `https://DOMAIN_ANDA/login`. Masuk dengan admin y
    chown -R hosting-panel:hosting-panel /var/www/hosting-panel/storage /var/www/hosting-panel/bootstrap/cache
    ```
 
-## 14. Catatan keamanan & fitur lanjutan
+## 14. Catatan keamanan & kontrol resource
 
-- Kuota disk per akun dan pembagian CPU/RAM per akun (saat ini Node.js dibatasi per systemd unit `MemoryMax=256M`/`CPUQuota=50%`, Web Terminal dibatasi `ulimit` + timeout 180 detik, sementara batas total tetap pada tingkat LXC/VPS).
-- Penangguhan akun yang menghentikan runtime dan memblokir routing secara otomatis.
+- **Kuota Disk & Pemantauan Resource**: admin dapat mengatur kuota disk (MB), domain, dan database per akun. Panel menghitung pemakaian disk real-time (`public_html` + database MariaDB) dan menegakkan batas kuota otomatis di File Manager (upload, edit, copy, compress, extract ZIP).
+- **Penangguhan Akun (Suspend / Unsuspend)**: saat akun ditangguhkan oleh admin, worker otomatis mengganti vhost Nginx domain menjadi halaman `503 Akun Ditangguhkan`, menghentikan layanan Node.js dan cron job user, serta memblokir akses portal secara langsung.
+- **Log Viewer**: pengguna dapat memantau log error PHP (`~/logs/php-error.log`), log cron (`~/logs/cron.log`), dan log aplikasi Node.js (`journalctl`) di menu `/akun/logs`.
+- Batas CPU/RAM per Node.js unit (`MemoryMax=512M`/`CPUQuota=80%`) dan Web Terminal (`MemoryMax=1536M`, `ulimit`, timeout 180 detik) diterapkan per eksekusi, sementara batas total tetap pada tingkat LXC/VPS.
 
 Jangan membuka pendaftaran umum tanpa verifikasi admin pada satu LXC bersama.
 

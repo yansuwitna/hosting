@@ -17,6 +17,7 @@ const props = defineProps({
     items: { type: Array, default: () => [] },
     folderTree: { type: Array, default: () => [] },
     stats: { type: Object, default: () => ({ folders: 0, files: 0, totalSize: 0 }) },
+    diskUsage: { type: Object, default: null },
     publicHtmlRoot: { type: String, default: '' },
     error: { type: String, default: null },
 });
@@ -145,7 +146,8 @@ function sizeLabel(value) {
     if (value == null) return '—';
     if (value < 1024) return `${value} B`;
     if (value < 1048576) return `${(value / 1024).toFixed(1)} KB`;
-    return `${(value / 1048576).toFixed(2)} MB`;
+    if (value < 1073741824) return `${(value / 1048576).toFixed(1)} MB`;
+    return `${(value / 1073741824).toFixed(2)} GB`;
 }
 
 function dateLabel(value) {
@@ -403,6 +405,26 @@ function runContextAction(action) {
                 </div>
             </div>
             <div class="flex items-center gap-2">
+                <div
+                    v-if="diskUsage"
+                    class="hidden items-center gap-2 rounded-lg border px-2.5 py-1 text-[10px] lg:flex"
+                    :class="diskUsage.percent >= 95
+                        ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300'
+                        : diskUsage.percent >= 80
+                            ? 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300'"
+                    :title="`File: ${sizeLabel(diskUsage.filesBytes)} · Database: ${sizeLabel(diskUsage.databaseBytes)}`"
+                >
+                    <HardDrive :size="13" />
+                    <span class="font-semibold">{{ sizeLabel(diskUsage.totalBytes) }} / {{ sizeLabel(diskUsage.quotaBytes) }}</span>
+                    <span class="h-1.5 w-14 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                        <span
+                            class="block h-full rounded-full"
+                            :class="diskUsage.percent >= 95 ? 'bg-rose-500' : diskUsage.percent >= 80 ? 'bg-amber-500' : 'bg-indigo-500'"
+                            :style="{ width: `${diskUsage.percent}%` }"
+                        />
+                    </span>
+                </div>
                 <a href="/akun" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800">
                     <ArrowLeft :size="14" /><span class="hidden sm:inline">Kembali ke Panel</span>
                 </a>

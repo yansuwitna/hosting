@@ -14,6 +14,7 @@ use App\Http\Controllers\Portal\DomainManagementController;
 use App\Http\Controllers\Portal\FileManagerController;
 use App\Http\Controllers\Portal\GitHubController;
 use App\Http\Controllers\Portal\HostingToolsController;
+use App\Http\Controllers\Portal\LogViewerController;
 use App\Http\Controllers\Portal\ProfileController;
 use App\Http\Controllers\Portal\TerminalController;
 use App\Http\Controllers\PublicApiController;
@@ -45,12 +46,13 @@ Route::middleware('auth:admin')->prefix('admin')->name('admin.')->group(function
     Route::get('/users/check-availability', [PortalUserController::class, 'checkAvailability'])->name('users.check-availability');
     Route::get('/users/{username}', [PortalUserController::class, 'show'])->where('username', '[A-Za-z0-9_.-]+')->name('users.show');
     Route::put('/users/{username}', [PortalUserController::class, 'update'])->where('username', '[A-Za-z0-9_.-]+')->name('users.update');
+    Route::post('/users/{username}/toggle-status', [PortalUserController::class, 'toggleStatus'])->where('username', '[A-Za-z0-9_.-]+')->name('users.toggle-status');
     Route::delete('/users/{username}', [PortalUserController::class, 'destroy'])->where('username', '[A-Za-z0-9_.-]+')->name('users.destroy');
     Route::get('/appearance', [SiteAppearanceController::class, 'edit'])->name('appearance.edit');
     Route::post('/appearance', [SiteAppearanceController::class, 'update'])->name('appearance.update');
 });
 
-Route::middleware('auth:portal')->group(function () {
+Route::middleware(['auth:portal', 'portal.active'])->group(function () {
     Route::post('/logout', [PortalSessionController::class, 'destroy'])->name('portal.logout');
     Route::get('/akun', PortalDashboardController::class)->name('portal.dashboard');
     Route::prefix('akun')->name('portal.')->group(function () {
@@ -90,6 +92,9 @@ Route::middleware('auth:portal')->group(function () {
         Route::put('/cronjobs/{cronJob}', [CronJobController::class, 'update'])->whereNumber('cronJob')->name('cronjobs.update');
         Route::post('/cronjobs/{cronJob}/run', [CronJobController::class, 'runNow'])->whereNumber('cronJob')->middleware('throttle:15,1')->name('cronjobs.run');
         Route::delete('/cronjobs/{cronJob}', [CronJobController::class, 'destroy'])->whereNumber('cronJob')->name('cronjobs.destroy');
+        Route::get('/logs', [LogViewerController::class, 'index'])->name('logs');
+        Route::get('/logs/fetch', [LogViewerController::class, 'fetch'])->middleware('throttle:60,1')->name('logs.fetch');
+        Route::post('/logs/clear', [LogViewerController::class, 'clear'])->middleware('throttle:20,1')->name('logs.clear');
         Route::get('/panduan', [HostingToolsController::class, 'guide'])->name('guide');
         Route::get('/github', [GitHubController::class, 'index'])->name('github');
         Route::post('/github', [GitHubController::class, 'store'])->name('github.store');

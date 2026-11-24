@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Portal;
 
 use App\Http\Controllers\Controller;
 use App\Models\HostingActivity;
+use App\Services\DiskQuotaService;
 use App\Services\TenantFileService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -16,7 +17,7 @@ use Throwable;
 
 class FileManagerController extends Controller
 {
-    public function index(Request $request, TenantFileService $files): Response
+    public function index(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): Response
     {
         $user = $request->user('portal');
         $path = trim((string) $request->query('path', ''), '/');
@@ -55,6 +56,7 @@ class FileManagerController extends Controller
                 'files' => $fileCount,
                 'totalSize' => $totalSize,
             ],
+            'diskUsage' => $diskQuota->usage($user->username, true),
             'publicHtmlRoot' => rtrim(config('hosting.public_root', '/home'), '/').'/'.$user->username.'/public_html',
             'error' => $error,
         ]);
@@ -79,21 +81,37 @@ class FileManagerController extends Controller
         ]);
     }
 
-    public function write(Request $request, TenantFileService $files): RedirectResponse
+    public function write(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate(['path' => ['required', 'string', 'max:1024'], 'contents' => ['present', 'nullable', 'string', 'max:1000000']]);
         $user = $request->user('portal');
-        $files->write($user->username, $data['path'], (string) ($data['contents'] ?? ''));
+        $contents = (string) ($data['contents'] ?? '');
+        $existingSize = $files->pathSizeBytes($user->username, $data['path']);
+        $delta = max(0, strlen($contents) - $existingSize);
+        if ($delta > 0) {
+            try {
+                $diskQuota->assertWithinQuota($user->username, $delta);
+            } catch (Throwable $exception) {
+                return back()->withErrors(['file' => $exception->getMessage()]);
+            }
+        }
+        $files->write($user->username, $data['path'], $contents);
+        $diskQuota->usage($user->username, true);
         $this->activity($user->username, 'file_diedit', 'File '.$data['path'].' diperbarui.');
 
         return back()->with('status', 'File berhasil disimpan.');
     }
 
-    public function createFile(Request $request, TenantFileService $files): RedirectResponse
+    public function createFile(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate(['path' => ['nullable', 'string', 'max:1024'], 'name' => ['required', 'string', 'max:180']]);
         $path = trim(($data['path'] ?? '').'/'.$data['name'], '/');
         $user = $request->user('portal');
+        try {
+            $diskQuota->assertWithinQuota($user->username, 0);
+        } catch (Throwable $exception) {
+            return back()->withErrors(['file' => $exception->getMessage()]);
+        }
         $files->write($user->username, $path, '');
         $this->activity($user->username, 'file_dibuat', 'File '.$data['name'].' dibuat.');
 
@@ -110,7 +128,7 @@ class FileManagerController extends Controller
         return back()->with('status', 'Folder berhasil dibuat.');
     }
 
-    public function upload(Request $request, TenantFileService $files): RedirectResponse
+    public function upload(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate([
             'path' => ['nullable', 'string', 'max:1024'],
@@ -131,6 +149,16 @@ class FileManagerController extends Controller
         }
 
         $user = $request->user('portal');
+        $incomingBytes = 0;
+        foreach ($uploadedList as $uploaded) {
+            $incomingBytes += max(0, (int) ($uploaded->getSize() ?: 0));
+        }
+        try {
+            $diskQuota->assertWithinQuota($user->username, $incomingBytes);
+        } catch (Throwable $exception) {
+            return back()->withErrors(['file' => $exception->getMessage()]);
+        }
+
         $basePath = trim((string) ($data['path'] ?? ''), '/');
         $names = [];
         foreach ($uploadedList as $uploaded) {
@@ -140,6 +168,7 @@ class FileManagerController extends Controller
             $names[] = $name;
         }
 
+        $diskQuota->usage($user->username, true);
         $count = count($names);
         $this->activity($user->username, 'file_diunggah', $count === 1 ? 'File '.$names[0].' diunggah.' : $count.' file diunggah.');
 
@@ -162,17 +191,18 @@ class FileManagerController extends Controller
         return back()->with('status', 'Nama item berhasil diubah.');
     }
 
-    public function delete(Request $request, TenantFileService $files): RedirectResponse
+    public function delete(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate(['path' => ['required', 'string', 'max:1024']]);
         $user = $request->user('portal');
         $files->delete($user->username, $data['path']);
+        $diskQuota->usage($user->username, true);
         $this->activity($user->username, 'file_dihapus', 'Item '.$data['path'].' dihapus.');
 
         return back()->with('status', 'Item berhasil dihapus.');
     }
 
-    public function bulkDelete(Request $request, TenantFileService $files): RedirectResponse
+    public function bulkDelete(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate([
             'paths' => ['required', 'array', 'min:1', 'max:100'],
@@ -183,13 +213,14 @@ class FileManagerController extends Controller
         foreach ($data['paths'] as $path) {
             $files->delete($user->username, $path);
         }
+        $diskQuota->usage($user->username, true);
         $count = count($data['paths']);
         $this->activity($user->username, 'file_dihapus', $count.' item dihapus sekaligus.');
 
         return back()->with('status', $count.' item berhasil dihapus.');
     }
 
-    public function compress(Request $request, TenantFileService $files): RedirectResponse
+    public function compress(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate([
             'paths' => ['required', 'array', 'min:1', 'max:100'],
@@ -199,16 +230,27 @@ class FileManagerController extends Controller
         ]);
 
         $user = $request->user('portal');
+        $estimatedBytes = 0;
+        foreach ($data['paths'] as $itemPath) {
+            $estimatedBytes += $files->pathSizeBytes($user->username, $itemPath);
+        }
+        try {
+            $diskQuota->assertWithinQuota($user->username, $estimatedBytes);
+        } catch (Throwable $exception) {
+            return back()->withErrors(['file' => $exception->getMessage()]);
+        }
+
         $basePath = trim((string) ($data['path'] ?? ''), '/');
         $archiveName = basename(str_replace('\\', '/', $data['name']));
         $target = $basePath === '' ? $archiveName : $basePath.'/'.$archiveName;
         $files->compress($user->username, $data['paths'], $target);
+        $diskQuota->usage($user->username, true);
         $this->activity($user->username, 'file_dikompres', 'Arsip '.$archiveName.' dibuat.');
 
         return back()->with('status', 'Arsip ZIP berhasil dibuat.');
     }
 
-    public function extract(Request $request, TenantFileService $files): RedirectResponse
+    public function extract(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate([
             'path' => ['required', 'string', 'max:1024'],
@@ -216,19 +258,34 @@ class FileManagerController extends Controller
         ]);
 
         $user = $request->user('portal');
+        try {
+            $uncompressed = $files->zipUncompressedBytes($user->username, $data['path']);
+            $diskQuota->assertWithinQuota($user->username, $uncompressed);
+        } catch (Throwable $exception) {
+            return back()->withErrors(['file' => $exception->getMessage()]);
+        }
+
         $destination = trim((string) ($data['destination'] ?? ''), '/');
         $extracted = $files->extract($user->username, $data['path'], $destination);
+        $diskQuota->usage($user->username, true);
         $this->activity($user->username, 'file_diekstrak', 'Arsip '.$data['path'].' diekstrak ('.$extracted.' file).');
 
         return back()->with('status', 'Arsip berhasil diekstrak ('.$extracted.' file).');
     }
 
-    public function transfer(Request $request, TenantFileService $files): RedirectResponse
+    public function transfer(Request $request, TenantFileService $files, DiskQuotaService $diskQuota): RedirectResponse
     {
         $data = $request->validate(['path' => ['required', 'string', 'max:1024'], 'destination' => ['required', 'string', 'max:1024'], 'operation' => ['required', 'in:copy,move']]);
         $user = $request->user('portal');
         if ($data['operation'] === 'copy') {
+            try {
+                $copyBytes = $files->pathSizeBytes($user->username, $data['path']);
+                $diskQuota->assertWithinQuota($user->username, $copyBytes);
+            } catch (Throwable $exception) {
+                return back()->withErrors(['file' => $exception->getMessage()]);
+            }
             $files->copy($user->username, $data['path'], $data['destination']);
+            $diskQuota->usage($user->username, true);
         } else {
             $files->move($user->username, $data['path'], $data['destination']);
         }

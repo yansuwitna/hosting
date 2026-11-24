@@ -1,0 +1,30 @@
+[Unit]
+Description=Hosting Panel Remote Node Provisioning Agent
+After=network-online.target mariadb.service nginx.service
+Wants=network-online.target mariadb.service nginx.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0027
+Environment=HOSTING_ROOT=/srv/hosting
+Environment=HOSTING_PUBLIC_ROOT=/home
+Environment=PHP_FPM_VERSION=8.3
+EnvironmentFile=/etc/default/hosting-node-agent
+ExecStart=/usr/bin/python3 /usr/local/libexec/hosting-provisioner.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=yes
+ProtectHome=no
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/srv/hosting /home
+
+[Install]
+WantedBy=multi-user.target

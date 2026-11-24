@@ -13,15 +13,20 @@ Fondasi panel hosting multi-pengguna dengan Laravel, Vue, dan Inertia. Rancangan
   - **Arch Linux** & turunannya (`pacman`: Arch, Manjaro, EndeavourOS, CachyOS)
   - **openSUSE / SLES** (`zypper`: Leap, Tumbleweed, SLES)
 
-## Instal dependensi sistem (otomatis lintas distro Linux)
+## Instal otomatis 1 perintah (lintas distro Linux)
 
-Skrip `scripts/install-dependencies.sh` otomatis mendeteksi keluarga distro Linux (`ID` & `ID_LIKE` di `/etc/os-release`), manajer paket (`apt`, `dnf`/`yum`, `pacman`, `zypper`), serta arsitektur CPU (`x86_64` / `aarch64`). Jalankan di VPS/LXC sebagai root:
+Untuk server/VPS/LXC baru (Debian/Ubuntu, RHEL/Rocky/Alma/Fedora, Arch/Manjaro, atau openSUSE/SLES), cukup jalankan satu perintah sebagai root:
 
 ```sh
-./scripts/install-dependencies.sh
+./scripts/setup-server.sh --domain DOMAIN_ANDA
 ```
 
-Skrip memasang PHP-FPM (multi-versi di Debian/Ubuntu via Sury/Ondřej dan di RHEL/Fedora via Remi SCL; atau PHP-FPM distro di Arch/openSUSE), Composer 2 resmi (`/usr/local/bin/composer`), MariaDB, Nginx, `cloudflared`, Python 3, serta Node.js 24 LTS + 20/22 LTS (`/opt/node-*`). Worker (`provisioner/worker.py`) dan `RuntimeCatalog` juga otomatis menyesuaikan user web (`www-data`/`nginx`/`http`/`wwwrun`), layout Nginx (`sites-enabled` vs `conf.d`), dan layout PHP-FPM per distro. Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
+Skrip `scripts/setup-server.sh` otomatis menjalankan `scripts/install-dependencies.sh`, membuat user `hosting-panel` & database MariaDB, menghasilkan `.env` produksi, build Laravel + Vite, memasang **phpMyAdmin 5.2+ resmi** lengkap dengan Dual-Login SSO, membuat pool PHP-FPM & vhost Nginx sesuai layout distro, memasang `hosting-provisioner.service`, membuat admin pertama, lalu menjalankan `scripts/healthcheck.sh`.
+
+Skrip operasional lain yang tersedia di `scripts/`:
+- `./scripts/install-dependencies.sh` — hanya memasang paket sistem & multi-versi PHP/Node.js.
+- `./scripts/update-app.sh` — memperbarui aplikasi produksi secara aman (sync source, Composer/Vite, migrasi, pulihkan ACL, sinkronkan `worker.py`, reload service).
+- `./scripts/healthcheck.sh` — memeriksa kesehatan seluruh layanan, socket provisioner, MariaDB, ACL, SELinux, dan endpoint Nginx/phpMyAdmin.
 
 ## Menjalankan lokal
 
@@ -53,6 +58,8 @@ Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi
 - **File Explorer** terpisah (terbuka di tab baru dengan tampilan full-screen 3-pane: pohon folder, mode List/Grid, drag & drop multi-upload hingga 20 MB, editor kode `Ctrl+S`, preview gambar, Compress/Extract ZIP aman dari Zip Slip, bulk delete, copy/move/rename, dengan proteksi path traversal & symlink).
 - **Integrasi GitHub + SSH Key + Webhook Auto-Pull** (`/akun/github`): dukungan **Public & Private Key SSH** (input manual atau generate Ed25519 otomatis) untuk clone/pull repo publik (HTTPS) maupun privat (SSH), serta **Webhook URL + Secret (HMAC-SHA256)** per repository agar setiap `git push` langsung melakukan `git pull` otomatis.
 - **Cron Job Scheduler** (`/akun/cronjobs`): buat, edit, aktif/nonaktifkan, uji jalan langsung, dan hapus cron job per akun (disinkronkan otomatis ke `/etc/cron.d/hosting-<user>`).
+- **Log Viewer** (`/akun/logs`): pantau **PHP Error Log**, **Cron Job Log**, dan **Node.js App Log** (`journalctl`) dengan filter teks, auto-refresh, salin, dan tombol bersihkan log.
+- **Kuota Disk & Penangguhan Akun (Suspend/Unsuspend)**: admin dapat mengatur kuota disk/domain/database per akun, memantau pemakaian disk real-time (file `public_html` + database MariaDB) dengan penegakan kuota otomatis di File Manager, serta menangguhkan/mengaktifkan kembali akun di level sistem (halaman 503 Nginx, menghentikan Node.js & cron job, dan memblokir sesi portal).
 - **Web Terminal Terisolasi** (`/akun/terminal`): jalankan `composer install/update`, `npm install`, `npm run build`, `php artisan migrate`, `git`, dan perintah CLI lainnya sebagai user Linux masing-masing (dibatasi di dalam `public_html`, `ulimit`, dan timeout 180 detik).
 - Jangan memberi proses web Laravel akses root. Worker (`provisioner/worker.py`) hanya menerima operasi tervalidasi melalui Unix socket dengan pemeriksaan `SO_PEERCRED`.
 

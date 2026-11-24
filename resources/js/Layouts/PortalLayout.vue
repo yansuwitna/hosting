@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
-import { Activity, BookOpen, ChevronRight, Clock, Cloud, Database, FileText, GitBranch, Globe, LayoutDashboard, LogOut, Menu, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, ShieldCheck, Sun, Terminal, UserRound, Users, X } from '@lucide/vue';
+import { Activity, BookOpen, ChevronRight, Clock, Cloud, Database, FileText, GitBranch, Globe, LayoutDashboard, LogOut, Menu, Moon, Network, PanelLeftClose, PanelLeftOpen, ScrollText, Server, ShieldCheck, Sun, Terminal, UserRound, Users, X } from '@lucide/vue';
 
 defineProps({ title: { type: String, required: true }, user: { type: Object, required: true } });
 const page = usePage();
@@ -18,6 +18,7 @@ const links = [
     { label: 'Domain & Subdomain', href: '/akun/domains', icon: Globe },
     { label: 'Web Terminal', href: '/akun/terminal', icon: Terminal },
     { label: 'Cron Job', href: '/akun/cronjobs', icon: Clock },
+    { label: 'Log Viewer', href: '/akun/logs', icon: ScrollText },
     { label: 'Profil Saya', href: '/akun/profile', icon: UserRound },
     { label: 'Panduan Deploy', href: '/akun/panduan', icon: BookOpen },
 ];

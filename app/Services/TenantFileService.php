@@ -555,6 +555,84 @@ class TenantFileService
         }
     }
 
+    public function directorySizeBytes(string $username): int
+    {
+        try {
+            $root = $this->resolve($username);
+            if (! is_dir($root) || ! is_readable($root)) {
+                return 0;
+            }
+            $bytes = 0;
+            $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS));
+            foreach ($iterator as $item) {
+                if ($item->isLink() || ! $item->isFile()) {
+                    continue;
+                }
+                $bytes += (int) $item->getSize();
+            }
+
+            return $bytes;
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    public function pathSizeBytes(string $username, string $relativePath): int
+    {
+        try {
+            $target = $this->resolve($username, $relativePath);
+            if (is_link($target)) {
+                return 0;
+            }
+            if (is_file($target)) {
+                return (int) filesize($target);
+            }
+            if (! is_dir($target)) {
+                return 0;
+            }
+            $bytes = 0;
+            $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($target, \FilesystemIterator::SKIP_DOTS));
+            foreach ($iterator as $item) {
+                if ($item->isLink() || ! $item->isFile()) {
+                    continue;
+                }
+                $bytes += (int) $item->getSize();
+            }
+
+            return $bytes;
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    public function zipUncompressedBytes(string $username, string $archivePath): int
+    {
+        if (! class_exists(ZipArchive::class)) {
+            return 0;
+        }
+        $archiveFile = $this->resolve($username, $archivePath);
+        if (! is_file($archiveFile) || ! is_readable($archiveFile)) {
+            return 0;
+        }
+        $zip = new ZipArchive();
+        if ($zip->open($archiveFile) !== true) {
+            return 0;
+        }
+        $total = 0;
+        try {
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $stat = $zip->statIndex($i);
+                if ($stat !== false) {
+                    $total += (int) ($stat['size'] ?? 0);
+                }
+            }
+        } finally {
+            $zip->close();
+        }
+
+        return $total;
+    }
+
     public function countFiles(string $username): ?int
     {
         try {
