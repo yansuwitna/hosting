@@ -3,8 +3,7 @@
 /public/hot
 /.env
 /.phpunit.cache
-/storage/*.key
-/storage/framework/*
+/storage/*
 /database/*.sqlite
 /bootstrap/cache/*.php
 pesan.txt
