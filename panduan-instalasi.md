@@ -1,12 +1,17 @@
 # Panduan Instalasi Hosting Panel
 
-Panduan ini memasang fondasi panel pada **Debian (11/12/13+) atau Ubuntu (20.04/22.04/24.04/26.04+) VPS/LXC** (misalnya di Proxmox). Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
+Panduan ini memasang fondasi panel pada **VPS/LXC Linux berbasis `systemd`** (Debian/Ubuntu & turunannya, RHEL/Rocky/Alma/CentOS/Oracle/Fedora, Arch/Manjaro, serta openSUSE/SLES). Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 
 > Panel dan worker provisioning sudah mendukung pembuatan user Linux, direktori akun, manajemen domain/subdomain (**PHP multi-versi**, **Node.js terisolasi**, dan **Statis**), manajemen database MariaDB, **File Explorer** (terbuka di tab baru, upload hingga 20 MB, ZIP/Extract, preview gambar, editor kode), **Deploy GitHub**, **Cron Job**, **Web Terminal terisolasi** (`composer`, `npm`, `php artisan`), dan **phpMyAdmin Dual-Login (Login Manual + Panel SSO)**. LXC berbagi kernel host Proxmox; batasi akses pengguna dan jangan berikan akses Proxmox atau sudo kepada akun hosting.
 
 ## 1. Prasyarat
 
-- **Debian 11/12/13+** atau **Ubuntu Server 20.04/22.04/24.04/26.04+ LTS** di VPS/LXC Proxmox (rekomendasi: Debian 12/13 atau Ubuntu 22.04/24.04 LTS), sebaiknya unprivileged dan memakai `systemd`.
+- **Server/VPS/LXC Linux berbasis `systemd`** (`x86_64`/`amd64` atau `aarch64`/`arm64`):
+  - **Debian / Ubuntu family**: Debian 11/12/13+, Ubuntu 20.04/22.04/24.04/26.04+, serta turunan seperti Armbian, Raspberry Pi OS, Linux Mint, Pop!_OS.
+  - **RHEL / Fedora family**: RHEL 8/9/10, Rocky Linux, AlmaLinux, CentOS Stream, Oracle Linux, Fedora.
+  - **Arch family**: Arch Linux, Manjaro, EndeavourOS, CachyOS.
+  - **SUSE family**: openSUSE Leap, Tumbleweed, SLES.
+  - *(Distro non-systemd seperti Alpine/OpenRC tidak didukung karena worker memerlukan `systemd-run`, `systemctl`, dan `journalctl`.)*
 - Domain yang dikelola Cloudflare, tunnel yang sudah dibuat, dan akses administrator ke konfigurasi tunnel/DNS.
 - Resource LXC ditetapkan di Proxmox. Batas CPU/RAM ini berlaku untuk seluruh LXC, bukan per akun.
 - Akses root pada LXC untuk memasang paket dan membuat service worker.
@@ -23,7 +28,7 @@ cd /root/app
 ./scripts/install-dependencies.sh
 ```
 
-Skrip otomatis mendeteksi OS (Debian/Ubuntu) dan memasang **multi-versi PHP (8.1, 8.2, 8.3, 8.4 — menyesuaikan ketersediaan repo)** melalui `ppa:ondrej/php` (Ubuntu) atau `packages.sury.org/php` (Debian) dengan default CLI pada PHP 8.3, **Composer 2** resmi di `/usr/local/bin/composer`, **multi-versi Node.js (20 LTS, 22 LTS di `/opt/node-*`, dan 24 LTS default sistem)**, `git`, `openssh-client`, `cron`, `acl`, `rsync`, `python3`, `sudo`, MariaDB, Nginx, dan `cloudflared`. Jika ingin memilih versi tertentu saja saat instalasi, Anda bisa mengisi variabel environment sebelum menjalankan skrip, misalnya:
+Skrip otomatis mendeteksi keluarga distro Linux (`apt`, `dnf`/`yum`, `pacman`, atau `zypper`) dan arsitektur CPU, lalu memasang **PHP-FPM** (multi-versi 8.1–8.4 di Ubuntu/Debian via Ondřej/Sury dan di RHEL/Fedora via Remi SCL; atau PHP-FPM distro di Arch/openSUSE), **Composer 2** resmi di `/usr/local/bin/composer`, **multi-versi Node.js (20 LTS, 22 LTS di `/opt/node-*`, dan 24 LTS default sistem)**, `git`, `openssh-client`, `cron`/`cronie`, `acl`, `rsync`, `python3`, `sudo`, MariaDB, Nginx, dan `cloudflared` (serta mengatur boolean SELinux otomatis di RHEL/Fedora). Jika ingin memilih versi tertentu saja saat instalasi, Anda bisa mengisi variabel environment sebelum menjalankan skrip, misalnya:
 
 ```sh
 PHP_VERSIONS="8.2 8.3 8.4" NODE_EXTRA_MAJORS="20 22" ./scripts/install-dependencies.sh

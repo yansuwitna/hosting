@@ -29,7 +29,10 @@ SYSTEM_CONFIG_LOCK = threading.Lock()
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{2,31}$")
 SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
-RESERVED_USERS = {"root", "www-data", "nobody", "mysql", "postgres", "daemon", "bin", "sys", "sync"}
+RESERVED_USERS = {
+    "root", "www-data", "nginx", "http", "wwwrun", "apache", "hosting-panel",
+    "nobody", "mysql", "postgres", "daemon", "bin", "sys", "sync",
+}
 HOSTING_DOMAIN = os.environ.get("HOSTING_DOMAIN", "tkj-smkn1abang.my.id").lower()
 PHP_FPM_VERSION = os.environ.get("PHP_FPM_VERSION", "8.3")
 
@@ -41,6 +44,15 @@ SETFACL_BINS = ("/usr/bin/setfacl", "/bin/setfacl")
 FIND_BINS = ("/usr/bin/find", "/bin/find")
 TIMEOUT_BINS = ("/usr/bin/timeout", "/bin/timeout")
 BASH_BINS = ("/bin/bash", "/usr/bin/bash")
+NGINX_BINS = ("/usr/sbin/nginx", "/usr/bin/nginx", "/sbin/nginx")
+USERADD_BINS = ("/usr/sbin/useradd", "/usr/bin/useradd", "/sbin/useradd")
+USERDEL_BINS = ("/usr/sbin/userdel", "/usr/bin/userdel", "/sbin/userdel")
+GROUPDEL_BINS = ("/usr/sbin/groupdel", "/usr/bin/groupdel", "/sbin/groupdel")
+NOLOGIN_BINS = ("/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin")
+NOLOGIN_SHELLS = frozenset(NOLOGIN_BINS)
+GIT_BINS = ("/usr/bin/git", "/bin/git", "/usr/local/bin/git")
+SSH_KEYGEN_BINS = ("/usr/bin/ssh-keygen", "/bin/ssh-keygen")
+SSH_KEYSCAN_BINS = ("/usr/bin/ssh-keyscan", "/bin/ssh-keyscan")
 
 
 def system_bin(*candidates):
@@ -54,6 +66,85 @@ def strip_suffix(value, suffix):
     if suffix and value.endswith(suffix):
         return value[:-len(suffix)]
     return value
+
+
+def detect_web_identity():
+    """Return (web_user, web_group, web_gid) across Debian/Ubuntu, RHEL/Fedora, Arch, and openSUSE."""
+    env_user = os.environ.get("HOSTING_WEB_USER", "").strip()
+    env_group = os.environ.get("HOSTING_WEB_GROUP", "").strip()
+    candidates = []
+    if env_user:
+        candidates.append((env_user, env_group or env_user))
+    try:
+        with open("/etc/nginx/nginx.conf", encoding="utf-8") as conf:
+            for line in conf:
+                match = re.match(r"^\s*user\s+([A-Za-z0-9_.-]+)(?:\s+([A-Za-z0-9_.-]+))?\s*;", line)
+                if match:
+                    user_name = match.group(1)
+                    group_name = match.group(2) or user_name
+                    candidates.append((user_name, group_name))
+                    break
+    except OSError:
+        pass
+    candidates.extend([
+        ("www-data", "www-data"),
+        ("nginx", "nginx"),
+        ("http", "http"),
+        ("wwwrun", "www"),
+        ("wwwrun", "wwwrun"),
+        ("apache", "apache"),
+    ])
+    for user_name, group_name in candidates:
+        try:
+            pw = pwd.getpwnam(user_name)
+        except KeyError:
+            continue
+        try:
+            gr = grp.getgrnam(group_name)
+            return user_name, gr.gr_name, gr.gr_gid
+        except KeyError:
+            try:
+                gr = grp.getgrgid(pw.pw_gid)
+                return user_name, gr.gr_name, gr.gr_gid
+            except KeyError:
+                continue
+    raise ProvisioningError("could not determine Nginx web server user/group on this system")
+
+
+def uses_nginx_sites_layout():
+    return os.path.isdir("/etc/nginx/sites-available") and os.path.isdir("/etc/nginx/sites-enabled")
+
+
+def nginx_site_paths(filename):
+    """Return (config_path, symlink_path_or_None) matching the host distro's Nginx layout."""
+    if uses_nginx_sites_layout():
+        return (
+            f"/etc/nginx/sites-available/{filename}",
+            f"/etc/nginx/sites-enabled/{filename}",
+        )
+    return (f"/etc/nginx/conf.d/{filename}", None)
+
+
+def nginx_candidate_paths(filename):
+    """Return possible (config_path, symlink_path_or_None) tuples for locating existing configs."""
+    candidates = []
+    if uses_nginx_sites_layout():
+        candidates.append((
+            f"/etc/nginx/sites-available/{filename}",
+            f"/etc/nginx/sites-enabled/{filename}",
+        ))
+    candidates.append((f"/etc/nginx/conf.d/{filename}", None))
+    return candidates
+
+
+def php_open_basedir(home):
+    paths = [home]
+    for shared in ("/usr/share/php", "/usr/share/pear"):
+        if os.path.isdir(shared):
+            paths.append(shared)
+    if len(paths) == 1:
+        paths.append("/usr/share/php")
+    return ":".join(paths)
 
 
 class ProvisioningError(Exception):
@@ -103,18 +194,8 @@ def run(args, *, input_text=None):
     return result.stdout.strip()
 
 
-def schedule_php_fpm_reload():
-    unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
-    run([
-        system_bin(*SYSTEMD_RUN_BINS),
-        "--quiet",
-        "--collect",
-        f"--unit={unit_name}",
-        "--on-active=3s",
-        system_bin(*SYSTEMCTL_BINS),
-        "reload",
-        f"php{PHP_FPM_VERSION}-fpm",
-    ])
+def schedule_php_fpm_reload(php_version=None):
+    schedule_php_fpm_reload_version(php_version or PHP_FPM_VERSION)
 
 
 def sql_string(value):
@@ -161,7 +242,7 @@ def configure_file_manager_permissions(username, account):
     if os.stat(home).st_uid != account.pw_uid or os.stat(public_html).st_uid != account.pw_uid:
         raise ProvisioningError("hosting directories must be owned by the matching Linux user")
 
-    web_gid = grp.getgrnam("www-data").gr_gid
+    _web_user, _web_group, web_gid = detect_web_identity()
     os.chown(home, account.pw_uid, web_gid)
     os.chmod(home, 0o710)
     os.chown(public_html, account.pw_uid, web_gid)
@@ -200,15 +281,15 @@ def configure_site(username, subdomain, runtime):
 
     domain = f"{subdomain}.{HOSTING_DOMAIN}"
     home = os_home_path(username)
-    nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
-    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
-    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
-    fpm_socket = f"/run/php/php{PHP_FPM_VERSION}-fpm-{username}.sock"
+    nginx_available, nginx_enabled = nginx_site_paths(f"hosting-{username}.conf")
+    php_runtime = get_php_runtime(PHP_FPM_VERSION) if runtime == "php" else None
+    pool_file, fpm_socket = hosting_php_pool_paths(username, php_runtime["version"]) if php_runtime else (None, None)
+    _web_user, web_group, _web_gid = detect_web_identity()
     created_paths = []
 
-    if os.path.lexists(nginx_available) or os.path.lexists(nginx_enabled):
+    if os.path.lexists(nginx_available) or (nginx_enabled and os.path.lexists(nginx_enabled)):
         raise ProvisioningError("website configuration already exists")
-    if runtime == "php" and os.path.lexists(pool_file):
+    if runtime == "php" and pool_file and os.path.lexists(pool_file):
         raise ProvisioningError("PHP pool configuration already exists")
 
     if runtime == "php":
@@ -217,7 +298,7 @@ user = {username}
 group = {username}
 listen = {fpm_socket}
 listen.owner = {username}
-listen.group = www-data
+listen.group = {web_group}
 listen.mode = 0660
 pm = ondemand
 pm.max_children = 2
@@ -232,7 +313,7 @@ php_admin_value[max_execution_time] = 60
 php_admin_value[upload_max_filesize] = 16M
 php_admin_value[post_max_size] = 20M
 php_admin_value[error_log] = {home}/logs/php-error.log
-php_admin_value[open_basedir] = {home}:/usr/share/php
+php_admin_value[open_basedir] = {php_open_basedir(home)}
 php_admin_value[session.save_path] = {home}/tmp
 php_admin_value[upload_tmp_dir] = {home}/tmp
 php_admin_value[sys_temp_dir] = {home}/tmp
@@ -283,14 +364,15 @@ php_admin_value[sys_temp_dir] = {home}/tmp
         if pool is not None:
             write_config(pool_file, pool)
             created_paths.append(pool_file)
-            run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
+            run([php_runtime["binary"], "-t"])
         write_config(nginx_available, vhost)
         created_paths.append(nginx_available)
-        os.symlink(nginx_available, nginx_enabled)
-        created_paths.append(nginx_enabled)
-        run(["/usr/sbin/nginx", "-t"])
+        if nginx_enabled:
+            os.symlink(nginx_available, nginx_enabled)
+            created_paths.append(nginx_enabled)
+        run([system_bin(*NGINX_BINS), "-t"])
         if pool is not None:
-            schedule_php_fpm_reload()
+            schedule_php_fpm_reload(php_runtime["version"])
         run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     except Exception:
         for path in reversed(created_paths):
@@ -299,14 +381,14 @@ php_admin_value[sys_temp_dir] = {home}/tmp
             except FileNotFoundError:
                 pass
         try:
-            run(["/usr/sbin/nginx", "-t"])
+            run([system_bin(*NGINX_BINS), "-t"])
             run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
         except Exception:
             pass
         if pool is not None:
             try:
-                run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-                schedule_php_fpm_reload()
+                run([php_runtime["binary"], "-t"])
+                schedule_php_fpm_reload(php_runtime["version"])
             except Exception:
                 pass
         raise
@@ -369,11 +451,11 @@ def create_account(payload):
     user_created = False
 
     try:
-        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", os_home, "--shell", "/usr/sbin/nologin", "--user-group", username])
+        run([system_bin(*USERADD_BINS), "--no-create-home", "--home-dir", os_home, "--shell", system_bin(*NOLOGIN_BINS), "--user-group", username])
         user_created = True
         account = pwd.getpwnam(username)
         os.mkdir(os_home, 0o750)
-        web_gid = grp.getgrnam("www-data").gr_gid
+        _web_user, _web_group, web_gid = detect_web_identity()
         os.chown(os_home, account.pw_uid, web_gid)
         os.chmod(os_home, 0o710)
         os.mkdir(hosting_home_path(username), 0o700)
@@ -410,19 +492,21 @@ def create_account(payload):
     except Exception:
         if site_configured:
             try:
-                nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
-                nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
-                pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
+                nginx_available, nginx_enabled = nginx_site_paths(f"hosting-{username}.conf")
+                pool_file, _sock = hosting_php_pool_paths(username, PHP_FPM_VERSION) if runtime == "php" else (None, None)
                 for path in (nginx_enabled, nginx_available, pool_file):
+                    if not path:
+                        continue
                     try:
                         os.unlink(path)
                     except FileNotFoundError:
                         pass
-                run(["/usr/sbin/nginx", "-t"])
+                run([system_bin(*NGINX_BINS), "-t"])
                 run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
                 if runtime == "php":
-                    run([f"/usr/sbin/php-fpm{PHP_FPM_VERSION}", "-t"])
-                    schedule_php_fpm_reload()
+                    php_rt = get_php_runtime(PHP_FPM_VERSION)
+                    run([php_rt["binary"], "-t"])
+                    schedule_php_fpm_reload(php_rt["version"])
             except Exception:
                 pass
         if database_created or database_user_created:
@@ -435,7 +519,7 @@ def create_account(payload):
                 pass
         if user_created:
             try:
-                run(["/usr/sbin/userdel", username])
+                run([system_bin(*USERDEL_BINS), username])
             except Exception:
                 pass
         if os.path.isdir(hosting_home_path(username)) and not os.path.islink(hosting_home_path(username)):
@@ -504,7 +588,7 @@ def create_hosting_user(payload):
             private_group = grp.getgrnam(username)
         except KeyError as error:
             raise ProvisioningError("existing Linux account does not have its hosting group") from error
-        if (existing_account.pw_dir != os_home or existing_account.pw_shell != "/usr/sbin/nologin"
+        if (existing_account.pw_dir != os_home or existing_account.pw_shell not in NOLOGIN_SHELLS
                 or existing_account.pw_gid != private_group.gr_gid):
             raise ProvisioningError("Linux username already belongs to a different system account")
         if os.path.islink(os_home) or not os.path.isdir(os_home) or os.stat(os_home).st_uid != existing_account.pw_uid:
@@ -525,7 +609,7 @@ def create_hosting_user(payload):
                 os.chmod(home_path, 0o700)
         if not os.path.isdir(public_html_path(username)):
             os.mkdir(public_html_path(username), 0o2750)
-            os.chown(public_html_path(username), existing_account.pw_uid, grp.getgrnam("www-data").gr_gid)
+            os.chown(public_html_path(username), existing_account.pw_uid, detect_web_identity()[2])
         configure_file_manager_permissions(username, existing_account)
         create_database_login(username, database_username, database_password)
         return {"ok": True, "username": username, "home": os_home, "hosting_root": hosting_home, "database_username": database_username, "status": "already-created"}
@@ -542,10 +626,10 @@ def create_hosting_user(payload):
 
     user_created = False
     try:
-        run(["/usr/sbin/useradd", "--no-create-home", "--home-dir", os_home, "--shell", "/usr/sbin/nologin", "--user-group", username])
+        run([system_bin(*USERADD_BINS), "--no-create-home", "--home-dir", os_home, "--shell", system_bin(*NOLOGIN_BINS), "--user-group", username])
         user_created = True
         account = pwd.getpwnam(username)
-        web_gid = grp.getgrnam("www-data").gr_gid
+        _web_user, _web_group, web_gid = detect_web_identity()
         os.mkdir(home, 0o700)
         os.chown(home, account.pw_uid, web_gid)
         os.chmod(home, 0o700)
@@ -563,7 +647,7 @@ def create_hosting_user(payload):
     except Exception:
         if user_created:
             try:
-                run(["/usr/sbin/userdel", username])
+                run([system_bin(*USERDEL_BINS), username])
             except Exception:
                 pass
         if os.path.isdir(home) and not os.path.islink(home):
@@ -573,23 +657,109 @@ def create_hosting_user(payload):
         raise
 
 
-def hosting_php_pool_paths(username, php_version=None):
-    version = php_version or PHP_FPM_VERSION
-    pool_file = f"/etc/php/{version}/fpm/pool.d/hosting-{username}.conf"
-    fpm_socket = f"/run/php/php{version}-fpm-{username}.sock"
-    return pool_file, fpm_socket
+def installed_php_runtimes():
+    """Detect installed PHP-FPM runtimes across Debian/Ubuntu, RHEL/Fedora (Remi + default), Arch, and openSUSE."""
+    runtimes = {}
 
-
-def installed_php_versions():
-    versions = {}
+    # 1. Debian / Ubuntu multi-version layout (/etc/php/<ver>/fpm/pool.d + /usr/sbin/php-fpm<ver>)
     php_dir = "/etc/php"
     if os.path.isdir(php_dir):
         for entry in sorted(os.listdir(php_dir)):
             if re.fullmatch(r"\d+\.\d+", entry):
                 binary = f"/usr/sbin/php-fpm{entry}"
-                if os.path.isfile(binary) and os.access(binary, os.X_OK):
-                    versions[entry] = binary
-    return versions
+                pool_dir = f"/etc/php/{entry}/fpm/pool.d"
+                if os.path.isfile(binary) and os.access(binary, os.X_OK) and os.path.isdir(pool_dir):
+                    runtimes[entry] = {
+                        "version": entry,
+                        "binary": binary,
+                        "pool_dir": pool_dir,
+                        "service": f"php{entry}-fpm",
+                        "socket_dir": "/run/php",
+                    }
+
+    # 2. RHEL / Rocky / Alma / Fedora Remi SCL multi-version layout (/etc/opt/remi/php<XY>/php-fpm.d)
+    remi_root = "/etc/opt/remi"
+    if os.path.isdir(remi_root):
+        for slug in sorted(os.listdir(remi_root)):
+            match = re.fullmatch(r"php(\d)(\d+)", slug)
+            if not match:
+                continue
+            ver = f"{match.group(1)}.{match.group(2)}"
+            binary = f"/opt/remi/{slug}/root/usr/sbin/php-fpm"
+            pool_dir = f"/etc/opt/remi/{slug}/php-fpm.d"
+            if ver not in runtimes and os.path.isfile(binary) and os.access(binary, os.X_OK) and os.path.isdir(pool_dir):
+                remi_run = f"/var/opt/remi/{slug}/run/php-fpm"
+                socket_dir = remi_run if os.path.isdir(remi_run) else "/run/php-fpm"
+                runtimes[ver] = {
+                    "version": ver,
+                    "binary": binary,
+                    "pool_dir": pool_dir,
+                    "service": f"{slug}-php-fpm",
+                    "socket_dir": socket_dir,
+                }
+
+    # 3. Single-version distro layout (RHEL/Fedora default, Arch Linux, openSUSE)
+    for binary in ("/usr/sbin/php-fpm", "/usr/bin/php-fpm"):
+        if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            continue
+        try:
+            out = run([binary, "-v"])
+        except ProvisioningError:
+            continue
+        match = re.search(r"PHP\s+(\d+\.\d+)\.\d+", out)
+        if not match:
+            continue
+        ver = match.group(1)
+        if ver in runtimes:
+            continue
+        pool_dir = next(
+            (d for d in ("/etc/php-fpm.d", "/etc/php/php-fpm.d", "/etc/php8/fpm/php-fpm.d", "/etc/php/fpm/pool.d") if os.path.isdir(d)),
+            "/etc/php-fpm.d",
+        )
+        socket_dir = next(
+            (d for d in ("/run/php-fpm", "/run/php") if os.path.isdir(d)),
+            "/run/php-fpm",
+        )
+        runtimes[ver] = {
+            "version": ver,
+            "binary": binary,
+            "pool_dir": pool_dir,
+            "service": "php-fpm",
+            "socket_dir": socket_dir,
+        }
+
+    return runtimes
+
+
+def get_php_runtime(php_version=None):
+    runtimes = installed_php_runtimes()
+    if php_version and php_version in runtimes:
+        return runtimes[php_version]
+    if not php_version and PHP_FPM_VERSION in runtimes:
+        return runtimes[PHP_FPM_VERSION]
+    if runtimes and not php_version:
+        default_ver = sorted(runtimes.keys(), key=lambda v: [int(x) for x in v.split(".")])[-1]
+        return runtimes[default_ver]
+    ver = php_version or PHP_FPM_VERSION
+    return {
+        "version": ver,
+        "binary": f"/usr/sbin/php-fpm{ver}",
+        "pool_dir": f"/etc/php/{ver}/fpm/pool.d",
+        "service": f"php{ver}-fpm",
+        "socket_dir": "/run/php",
+    }
+
+
+def hosting_php_pool_paths(username, php_version=None):
+    runtime = get_php_runtime(php_version)
+    version = runtime["version"]
+    pool_file = os.path.join(runtime["pool_dir"], f"hosting-{username}.conf")
+    fpm_socket = os.path.join(runtime["socket_dir"], f"php{version}-fpm-{username}.sock")
+    return pool_file, fpm_socket
+
+
+def installed_php_versions():
+    return {ver: meta["binary"] for ver, meta in installed_php_runtimes().items()}
 
 
 def installed_node_versions():
@@ -640,7 +810,7 @@ def resolve_runtime_version(runtime, requested):
 
 
 def schedule_php_fpm_reload_version(php_version=None):
-    version = php_version or PHP_FPM_VERSION
+    runtime = get_php_runtime(php_version)
     unit_name = f"hosting-fpm-reload-{secrets.token_hex(6)}"
     run([
         system_bin(*SYSTEMD_RUN_BINS),
@@ -650,25 +820,27 @@ def schedule_php_fpm_reload_version(php_version=None):
         "--on-active=3s",
         system_bin(*SYSTEMCTL_BINS),
         "reload",
-        f"php{version}-fpm",
+        runtime["service"],
     ])
 
 
 def create_user_php_pool(username, account, php_version=None):
-    version = php_version or PHP_FPM_VERSION
-    pool_file, fpm_socket = hosting_php_pool_paths(username, version)
+    runtime = get_php_runtime(php_version)
+    pool_file, fpm_socket = hosting_php_pool_paths(username, runtime["version"])
     if os.path.lexists(pool_file):
         if os.path.islink(pool_file) or not os.path.isfile(pool_file):
             raise ProvisioningError("PHP-FPM pool path is not a regular file")
         return pool_file, fpm_socket, False
 
+    os.makedirs(runtime["socket_dir"], mode=0o755, exist_ok=True)
+    _web_user, web_group, _web_gid = detect_web_identity()
     home = os_home_path(username)
     pool = f"""[hosting_{username}]
 user = {username}
 group = {username}
 listen = {fpm_socket}
 listen.owner = {username}
-listen.group = www-data
+listen.group = {web_group}
 listen.mode = 0660
 pm = ondemand
 pm.max_children = 2
@@ -683,7 +855,7 @@ php_admin_value[max_execution_time] = 60
 php_admin_value[upload_max_filesize] = 16M
 php_admin_value[post_max_size] = 20M
 php_admin_value[error_log] = {home}/logs/php-error.log
-php_admin_value[open_basedir] = {home}:/usr/share/php
+php_admin_value[open_basedir] = {php_open_basedir(home)}
 php_admin_value[session.save_path] = {home}/tmp
 php_admin_value[upload_tmp_dir] = {home}/tmp
 php_admin_value[sys_temp_dir] = {home}/tmp
@@ -759,7 +931,7 @@ server.listen(port, host, () => {{
 }});
 """
     write_config(starter_path, starter_content)
-    web_gid = grp.getgrnam("www-data").gr_gid
+    _web_user, _web_group, web_gid = detect_web_identity()
     os.chown(starter_path, account.pw_uid, web_gid)
     os.chmod(starter_path, 0o660)
 
@@ -928,7 +1100,7 @@ def create_domain(payload):
     home = os_home_path(username)
     hosting_home = hosting_home_path(username)
     public_html = public_html_path(username)
-    if (account.pw_dir != home or account.pw_shell != "/usr/sbin/nologin"
+    if (account.pw_dir != home or account.pw_shell not in NOLOGIN_SHELLS
             or account.pw_gid != private_group.gr_gid):
         raise ProvisioningError("Linux account is not a managed hosting user")
     for directory in (home, public_html, hosting_home):
@@ -939,7 +1111,7 @@ def create_domain(payload):
     document_root = os.path.join(public_html, *relative_root.split("/"))
     created_directories = []
     current_path = public_html
-    web_gid = grp.getgrnam("www-data").gr_gid
+    _web_user, _web_group, web_gid = detect_web_identity()
     try:
         for segment in relative_root.split("/"):
             current_path = os.path.join(current_path, segment)
@@ -963,9 +1135,8 @@ def create_domain(payload):
                 pass
         raise
 
-    nginx_available = f"/etc/nginx/sites-available/{domain}.conf"
-    nginx_enabled = f"/etc/nginx/sites-enabled/{domain}.conf"
-    if os.path.lexists(nginx_available) or os.path.lexists(nginx_enabled):
+    nginx_available, nginx_enabled = nginx_site_paths(f"{domain}.conf")
+    if os.path.lexists(nginx_available) or (nginx_enabled and os.path.lexists(nginx_enabled)):
         for path in reversed(created_directories):
             try:
                 os.rmdir(path)
@@ -992,16 +1163,17 @@ def create_domain(payload):
         vhost = build_domain_vhost(username, domain, document_root, runtime, fpm_socket=fpm_socket, node_port=node_port)
         write_config(nginx_available, vhost)
         config_created = True
-        os.symlink(nginx_available, nginx_enabled)
-        enabled_created = True
+        if nginx_enabled:
+            os.symlink(nginx_available, nginx_enabled)
+            enabled_created = True
         if pool_created:
-            run([f"/usr/sbin/php-fpm{runtime_version}", "-t"])
-        run(["/usr/sbin/nginx", "-t"])
+            run([get_php_runtime(runtime_version)["binary"], "-t"])
+        run([system_bin(*NGINX_BINS), "-t"])
         if pool_created:
             schedule_php_fpm_reload_version(runtime_version)
         run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     except Exception:
-        if enabled_created:
+        if enabled_created and nginx_enabled:
             try:
                 os.unlink(nginx_enabled)
             except FileNotFoundError:
@@ -1050,7 +1222,7 @@ def delete_domain(payload):
     changed = remove_managed_domain_config(username, domain_id, domain)
     remove_node_service(domain_id)
     if changed:
-        run(["/usr/sbin/nginx", "-t"])
+        run([system_bin(*NGINX_BINS), "-t"])
         run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     return {"ok": True, "username": username, "domain_id": domain_id, "status": "disabled"}
 
@@ -1262,21 +1434,26 @@ def update_domain_root(payload):
     except KeyError as error:
         raise ProvisioningError("hosting Linux account does not exist") from error
     public_html = public_html_path(username)
-    if (account.pw_dir != os_home_path(username) or account.pw_shell != "/usr/sbin/nologin"
+    if (account.pw_dir != os_home_path(username) or account.pw_shell not in NOLOGIN_SHELLS
             or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
             or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
         raise ProvisioningError("hosting document root is missing or unsafe")
 
-    config_paths = [
-        (f"/etc/nginx/sites-available/{domain}.conf", f"/etc/nginx/sites-enabled/{domain}.conf"),
-        (f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf", f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"),
+    config_paths = (
+        nginx_candidate_paths(f"{domain}.conf")
+        + nginx_candidate_paths(f"hosting-domain-{domain_id}.conf")
+    )
+    existing_configs = [
+        (available, enabled)
+        for available, enabled in config_paths
+        if os.path.lexists(available) or (enabled and os.path.lexists(enabled))
     ]
-    existing_configs = [(available, enabled) for available, enabled in config_paths if os.path.lexists(available) or os.path.lexists(enabled)]
     if len(existing_configs) != 1:
         raise ProvisioningError("domain configuration is missing or ambiguous")
     available, enabled = existing_configs[0]
-    if (os.path.islink(available) or not os.path.isfile(available) or not os.path.islink(enabled)
-            or os.path.realpath(enabled) != os.path.realpath(available)):
+    if os.path.islink(available) or not os.path.isfile(available):
+        raise ProvisioningError("domain configuration path is unsafe")
+    if enabled is not None and (not os.path.islink(enabled) or os.path.realpath(enabled) != os.path.realpath(available)):
         raise ProvisioningError("domain configuration path is unsafe")
 
     try:
@@ -1296,7 +1473,7 @@ def update_domain_root(payload):
     target_root = os.path.join(public_html, *relative_root.split("/"))
     created_directories = []
     current_path = public_html
-    web_gid = grp.getgrnam("www-data").gr_gid
+    _web_user, _web_group, web_gid = detect_web_identity()
     pool_file = None
     fpm_socket = None
     pool_created = False
@@ -1332,15 +1509,15 @@ def update_domain_root(payload):
         write_config(available, new_config)
         try:
             if pool_created:
-                run([f"/usr/sbin/php-fpm{runtime_version}", "-t"])
-            run(["/usr/sbin/nginx", "-t"])
+                run([get_php_runtime(runtime_version)["binary"], "-t"])
+            run([system_bin(*NGINX_BINS), "-t"])
             if pool_created:
                 schedule_php_fpm_reload_version(runtime_version)
             run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
         except Exception:
             write_config(available, previous_config)
             try:
-                run(["/usr/sbin/nginx", "-t"])
+                run([system_bin(*NGINX_BINS), "-t"])
                 run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
             except Exception:
                 pass
@@ -1521,7 +1698,7 @@ def ensure_github_known_hosts(account, known_hosts):
         except OSError:
             pass
     try:
-        scanned = run(["/usr/bin/ssh-keyscan", "-t", "ed25519,rsa,ecdsa", "github.com"])
+        scanned = run([system_bin(*SSH_KEYSCAN_BINS), "-t", "ed25519,rsa,ecdsa", "github.com"])
         if scanned.strip():
             write_config(known_hosts, scanned.strip() + "\n")
             os.chown(known_hosts, account.pw_uid, account.pw_gid)
@@ -1534,7 +1711,7 @@ def ssh_key_fingerprint(public_key_path):
     if not os.path.isfile(public_key_path) or os.path.islink(public_key_path):
         return ""
     try:
-        out = run(["/usr/bin/ssh-keygen", "-lf", public_key_path])
+        out = run([system_bin(*SSH_KEYGEN_BINS), "-lf", public_key_path])
         parts = out.split()
         return parts[1] if len(parts) >= 2 else out
     except ProvisioningError:
@@ -1588,7 +1765,7 @@ def github_save_ssh_key(payload):
     write_config(temp_priv, private_key_clean)
     os.chmod(temp_priv, 0o600)
     try:
-        derived_pub = run(["/usr/bin/ssh-keygen", "-y", "-P", "", "-f", temp_priv]).strip()
+        derived_pub = run([system_bin(*SSH_KEYGEN_BINS), "-y", "-P", "", "-f", temp_priv]).strip()
     except ProvisioningError as error:
         try:
             os.unlink(temp_priv)
@@ -1625,7 +1802,7 @@ def github_generate_ssh_key(payload):
         if os.path.exists(path):
             os.unlink(path)
 
-    run(["/usr/bin/ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"{username}@{HOSTING_DOMAIN}", "-f", private_path])
+    run([system_bin(*SSH_KEYGEN_BINS), "-t", "ed25519", "-N", "", "-C", f"{username}@{HOSTING_DOMAIN}", "-f", private_path])
     os.chown(private_path, account.pw_uid, account.pw_gid)
     os.chmod(private_path, 0o600)
     os.chown(public_path, account.pw_uid, account.pw_gid)
@@ -1680,7 +1857,7 @@ def validate_github_repository_payload(payload):
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", branch)
             or ".." in branch or "//" in branch or branch.endswith("/") or "@{" in branch):
         raise ProvisioningError("Git branch is invalid")
-    run(["/usr/bin/git", "check-ref-format", "--branch", branch])
+    run([system_bin(*GIT_BINS), "check-ref-format", "--branch", branch])
 
     relative_root = payload.get("document_root")
     if (not isinstance(relative_root, str) or len(relative_root) > 180
@@ -1754,14 +1931,14 @@ def github_repository_paths(username, relative_root):
     except KeyError as error:
         raise ProvisioningError("hosting Linux account does not exist") from error
     public_html = public_html_path(username)
-    if (account.pw_dir != os_home_path(username) or account.pw_shell != "/usr/sbin/nologin"
+    if (account.pw_dir != os_home_path(username) or account.pw_shell not in NOLOGIN_SHELLS
             or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
             or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
         raise ProvisioningError("hosting public directory is missing or unsafe")
 
     current_path = public_html
     segments = relative_root.split("/")
-    web_gid = grp.getgrnam("www-data").gr_gid
+    web_user, _web_group, web_gid = detect_web_identity()
     for segment in segments[:-1]:
         current_path = os.path.join(current_path, segment)
         if os.path.islink(current_path):
@@ -1773,7 +1950,7 @@ def github_repository_paths(username, relative_root):
             os.mkdir(current_path, 0o2750)
             os.chown(current_path, account.pw_uid, web_gid)
             os.chmod(current_path, 0o2750)
-        run([system_bin(*SETFACL_BINS), "-m", "u:www-data:--x", current_path])
+        run([system_bin(*SETFACL_BINS), "-m", f"u:{web_user}:--x", current_path])
 
     target = os.path.join(public_html, *segments)
     if os.path.commonpath([public_html, target]) != public_html:
@@ -1782,10 +1959,11 @@ def github_repository_paths(username, relative_root):
 
 
 def apply_github_web_permissions(username, account, target):
+    web_user, _web_group, _web_gid = detect_web_identity()
     setfacl_bin = system_bin(*SETFACL_BINS)
     find_bin = system_bin(*FIND_BINS)
-    run([setfacl_bin, "-R", "-m", "u:hosting-panel:rwX,u:www-data:rX", target])
-    run([find_bin, target, "-type", "d", "-exec", setfacl_bin, "-d", "-m", "u:hosting-panel:rwx,u:www-data:r-x", "{}", "+"])
+    run([setfacl_bin, "-R", "-m", f"u:hosting-panel:rwX,u:{web_user}:rX", target])
+    run([find_bin, target, "-type", "d", "-exec", setfacl_bin, "-d", "-m", f"u:hosting-panel:rwx,u:{web_user}:r-x", "{}", "+"])
 
 
 def github_clone(payload):
@@ -1797,12 +1975,13 @@ def github_clone(payload):
         if (os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid
                 or next(os.scandir(target), None) is not None):
             raise ProvisioningError("Folder tujuan harus baru atau kosong dan dimiliki oleh akun Anda")
+    git_bin = system_bin(*GIT_BINS)
     try:
         run_as_hosting_user(username, [
-            "/usr/bin/git", "-c", "core.symlinks=false", "clone", "--depth", "1",
+            git_bin, "-c", "core.symlinks=false", "clone", "--depth", "1",
             "--single-branch", "--branch", branch, repository_url, target,
         ], use_ssh=use_ssh)
-        run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
+        run_as_hosting_user(username, [git_bin, "-C", target, "config", "core.symlinks", "false"])
         apply_github_web_permissions(username, account, target)
     except Exception:
         if os.path.isdir(target) and not os.path.islink(target) and os.stat(target).st_uid == account.pw_uid:
@@ -1828,15 +2007,16 @@ def github_pull(payload):
     account, _public_html, target = github_repository_paths(username, relative_root)
     if os.path.islink(target) or not os.path.isdir(target) or os.stat(target).st_uid != account.pw_uid:
         raise ProvisioningError("repository folder is missing or unsafe")
-    top_level = run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "rev-parse", "--show-toplevel"])
+    git_bin = system_bin(*GIT_BINS)
+    top_level = run_as_hosting_user(username, [git_bin, "-C", target, "rev-parse", "--show-toplevel"])
     if os.path.realpath(top_level) != os.path.realpath(target):
         raise ProvisioningError("target folder is not the repository root")
-    remote = run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "remote", "get-url", "origin"])
+    remote = run_as_hosting_user(username, [git_bin, "-C", target, "remote", "get-url", "origin"])
     if strip_suffix(remote.rstrip("/"), ".git").lower() != strip_suffix(repository_url.rstrip("/"), ".git").lower():
         raise ProvisioningError("repository remote does not match the saved GitHub repository")
-    run_as_hosting_user(username, ["/usr/bin/git", "-C", target, "config", "core.symlinks", "false"])
+    run_as_hosting_user(username, [git_bin, "-C", target, "config", "core.symlinks", "false"])
     run_as_hosting_user(username, [
-        "/usr/bin/git", "-C", target, "-c", "core.symlinks=false", "pull", "--ff-only", "origin", branch,
+        git_bin, "-C", target, "-c", "core.symlinks=false", "pull", "--ff-only", "origin", branch,
     ], use_ssh=use_ssh)
     apply_github_web_permissions(username, account, target)
     return {"ok": True, "repository_url": repository_url, "branch": branch, "document_root": relative_root, "status": "pulled"}
@@ -1866,11 +2046,10 @@ def validate_hosting_domain(domain):
 
 
 def remove_managed_domain_config(username, domain_id, domain=None):
-    legacy_available = f"/etc/nginx/sites-available/hosting-domain-{domain_id}.conf"
     paths = []
     if domain is not None:
-        paths.append((f"/etc/nginx/sites-available/{domain}.conf", f"/etc/nginx/sites-enabled/{domain}.conf"))
-    paths.append((legacy_available, f"/etc/nginx/sites-enabled/hosting-domain-{domain_id}.conf"))
+        paths.extend(nginx_candidate_paths(f"{domain}.conf"))
+    paths.extend(nginx_candidate_paths(f"hosting-domain-{domain_id}.conf"))
     changed = False
     for available, enabled in paths:
         if os.path.isfile(available) and not os.path.islink(available):
@@ -1891,7 +2070,8 @@ def remove_managed_domain_config(username, domain_id, domain=None):
                 if (len(relative_root) > 180
                         or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", relative_root)):
                     raise ProvisioningError("domain configuration has an invalid document root")
-        changed = remove_managed_config(enabled, available) or changed
+        if enabled is not None:
+            changed = remove_managed_config(enabled, available) or changed
         changed = remove_managed_config(available) or changed
     return changed
 
@@ -1945,7 +2125,7 @@ def delete_hosting_user(payload):
             private_group = grp.getgrnam(username)
         except KeyError as error:
             raise ProvisioningError("Linux account is missing its private hosting group") from error
-        if (account.pw_dir != os_home or account.pw_shell != "/usr/sbin/nologin"
+        if (account.pw_dir != os_home or account.pw_shell not in NOLOGIN_SHELLS
                 or account.pw_gid != private_group.gr_gid):
             raise ProvisioningError("refusing to delete a non-hosting Linux account")
 
@@ -1955,25 +2135,25 @@ def delete_hosting_user(payload):
         if account is not None and os.path.isdir(path) and os.stat(path).st_uid != account.pw_uid:
             raise ProvisioningError("hosting directory is not owned by the matching Linux user")
 
-    nginx_available = f"/etc/nginx/sites-available/hosting-{username}.conf"
-    nginx_enabled = f"/etc/nginx/sites-enabled/hosting-{username}.conf"
-    pool_file = f"/etc/php/{PHP_FPM_VERSION}/fpm/pool.d/hosting-{username}.conf"
-    nginx_changed = remove_managed_config(nginx_enabled, nginx_available)
-    nginx_changed = remove_managed_config(nginx_available) or nginx_changed
+    nginx_changed = False
+    for nginx_available, nginx_enabled in nginx_candidate_paths(f"hosting-{username}.conf"):
+        if nginx_enabled is not None:
+            nginx_changed = remove_managed_config(nginx_enabled, nginx_available) or nginx_changed
+        nginx_changed = remove_managed_config(nginx_available) or nginx_changed
     for domain_id, domain in domain_ids:
         nginx_changed = remove_managed_domain_config(username, domain_id, domain) or nginx_changed
         remove_node_service(domain_id)
     changed_php_versions = []
     for php_ver in set(list(installed_php_versions().keys()) + [PHP_FPM_VERSION]):
-        ver_pool = f"/etc/php/{php_ver}/fpm/pool.d/hosting-{username}.conf"
+        ver_pool, _sock = hosting_php_pool_paths(username, php_ver)
         if remove_managed_config(ver_pool):
             changed_php_versions.append(php_ver)
 
     if nginx_changed:
-        run(["/usr/sbin/nginx", "-t"])
+        run([system_bin(*NGINX_BINS), "-t"])
         run([system_bin(*SYSTEMCTL_BINS), "reload", "nginx"])
     for php_ver in changed_php_versions:
-        run([f"/usr/sbin/php-fpm{php_ver}", "-t"])
+        run([get_php_runtime(php_ver)["binary"], "-t"])
         schedule_php_fpm_reload_version(php_ver)
 
     for database_name, database_username in databases:
@@ -1983,7 +2163,7 @@ def delete_hosting_user(payload):
         database_sql(f"DROP USER IF EXISTS {sql_string(database_account)}@'localhost';\n")
 
     if account is not None:
-        run(["/usr/sbin/userdel", username])
+        run([system_bin(*USERDEL_BINS), username])
     try:
         private_group = grp.getgrnam(username)
     except KeyError:
@@ -1992,7 +2172,7 @@ def delete_hosting_user(payload):
         group_in_use = private_group.gr_mem or any(user.pw_gid == private_group.gr_gid for user in pwd.getpwall())
         if not group_in_use:
             try:
-                run(["/usr/sbin/groupdel", username])
+                run([system_bin(*GROUPDEL_BINS), username])
             except ProvisioningError:
                 pass
     remove_managed_config(f"/etc/cron.d/hosting-{username}")
@@ -2011,7 +2191,7 @@ def resolve_user_public_dir(username, relative_dir=""):
         raise ProvisioningError("hosting Linux account does not exist") from error
     home = os_home_path(username)
     public_html = public_html_path(username)
-    if (account.pw_dir != home or account.pw_shell != "/usr/sbin/nologin"
+    if (account.pw_dir != home or account.pw_shell not in NOLOGIN_SHELLS
             or account.pw_gid != private_group.gr_gid or os.path.islink(public_html)
             or not os.path.isdir(public_html) or os.stat(public_html).st_uid != account.pw_uid):
         raise ProvisioningError("hosting public directory is missing or unsafe")

@@ -1,7 +1,7 @@
 [Unit]
 Description=Allow-listed hosting account provisioner
-After=mariadb.service nginx.service php8.3-fpm.service
-Requires=mariadb.service nginx.service php8.3-fpm.service
+After=network.target mariadb.service nginx.service
+Wants=mariadb.service nginx.service
 
 [Service]
 Type=simple

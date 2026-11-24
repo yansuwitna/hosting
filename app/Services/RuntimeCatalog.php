@@ -12,6 +12,8 @@ class RuntimeCatalog
     public function phpVersions(): array
     {
         $versions = [];
+
+        // 1. Debian / Ubuntu multi-version layout (/etc/php/<ver>/fpm + /usr/sbin/php-fpm<ver>)
         foreach (glob('/etc/php/*/fpm', GLOB_ONLYDIR) ?: [] as $dir) {
             $version = basename(dirname($dir));
             if (! preg_match('/^\d+\.\d+$/', $version)) {
@@ -28,12 +30,49 @@ class RuntimeCatalog
             ];
         }
 
+        // 2. RHEL / Rocky / Alma / Fedora Remi SCL multi-version layout (/etc/opt/remi/php<XY>/php-fpm.d)
+        foreach (glob('/etc/opt/remi/php*/php-fpm.d', GLOB_ONLYDIR) ?: [] as $dir) {
+            $slug = basename(dirname($dir));
+            if (! preg_match('/^php(\d)(\d+)$/', $slug, $match)) {
+                continue;
+            }
+            $version = "{$match[1]}.{$match[2]}";
+            $binary = "/opt/remi/{$slug}/root/usr/sbin/php-fpm";
+            if (! is_executable($binary)) {
+                continue;
+            }
+            $versions[$version] ??= [
+                'version' => $version,
+                'label' => "PHP {$version}",
+                'binary' => $binary,
+            ];
+        }
+
+        // 3. Single-version distro layout (RHEL/Fedora default, Arch Linux, openSUSE)
+        foreach (['/usr/sbin/php-fpm', '/usr/bin/php-fpm'] as $binary) {
+            if (! is_file($binary) || ! is_executable($binary)) {
+                continue;
+            }
+            $output = @shell_exec(escapeshellarg($binary).' -v 2>/dev/null');
+            if (is_string($output) && preg_match('/PHP\s+(\d+\.\d+)\.\d+/', $output, $match)) {
+                $version = $match[1];
+                $versions[$version] ??= [
+                    'version' => $version,
+                    'label' => "PHP {$version}",
+                    'binary' => $binary,
+                ];
+            }
+        }
+
         if ($versions === []) {
             $majorMinor = PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;
+            $fallbackBin = is_executable("/usr/sbin/php-fpm{$majorMinor}")
+                ? "/usr/sbin/php-fpm{$majorMinor}"
+                : (is_executable('/usr/sbin/php-fpm') ? '/usr/sbin/php-fpm' : '/usr/bin/php-fpm');
             $versions[$majorMinor] = [
                 'version' => $majorMinor,
                 'label' => "PHP {$majorMinor}",
-                'binary' => "/usr/sbin/php-fpm{$majorMinor}",
+                'binary' => $fallbackBin,
             ];
         }
 

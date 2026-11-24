@@ -80,7 +80,7 @@ class PortalUserController extends Controller
     {
         $data = $request->validate([
             'nama' => ['required', 'string', 'max:100'],
-            'username' => ['required', 'string', 'max:32', 'regex:/^[a-z_][a-z0-9_-]{2,31}$/', 'not_in:root,www-data,nobody,mysql,postgres,daemon,bin,sys,sync', 'unique:tbl_pengguna,username'],
+            'username' => ['required', 'string', 'max:32', 'regex:/^[a-z_][a-z0-9_-]{2,31}$/', 'not_in:root,www-data,nginx,http,wwwrun,apache,hosting-panel,nobody,mysql,postgres,daemon,bin,sys,sync', 'unique:tbl_pengguna,username'],
             'email' => ['required', 'string', 'email', 'max:100', 'unique:tbl_pengguna,email'],
             'password' => ['required', 'string', 'min:8', 'confirmed'],
             'status' => ['required', Rule::in(['aktif', 'nonaktif'])],
@@ -204,7 +204,7 @@ class PortalUserController extends Controller
         $availability = [];
 
         if (! empty($data['username'])) {
-            $reservedUsers = ['root', 'www-data', 'nobody', 'mysql', 'postgres', 'daemon', 'bin', 'sys', 'sync'];
+            $reservedUsers = ['root', 'www-data', 'nginx', 'http', 'wwwrun', 'apache', 'hosting-panel', 'nobody', 'mysql', 'postgres', 'daemon', 'bin', 'sys', 'sync'];
             $availability['username'] = ! in_array($data['username'], $reservedUsers, true)
                 && ! PortalUser::query()->where('username', $data['username'])
                 ->when(! empty($data['except_username']), fn ($query) => $query->where('username', '!=', $data['except_username']))

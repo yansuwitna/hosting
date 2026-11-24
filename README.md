@@ -7,17 +7,21 @@ Fondasi panel hosting multi-pengguna dengan Laravel, Vue, dan Inertia. Rancangan
 - PHP 8.3+ dengan ekstensi Laravel yang diperlukan (PDO SQLite untuk pengembangan; PDO MySQL untuk produksi)
 - Composer 2
 - Node.js 24 LTS dan npm
-- Debian (11/12/13+) atau Ubuntu (20.04/22.04/24.04/26.04+) VPS/LXC dengan `systemd` untuk deployment; jangan gunakan environment produksi untuk pengembangan
+- Server/VPS/LXC Linux berbasis `systemd`:
+  - **Debian / Ubuntu** & turunannya (`apt`: Debian 11+, Ubuntu 20.04+, Linux Mint, Pop!_OS, Armbian, Raspberry Pi OS)
+  - **RHEL / Fedora** & turunannya (`dnf`/`yum`: RHEL 8+, Rocky Linux, AlmaLinux, CentOS Stream, Oracle Linux, Fedora)
+  - **Arch Linux** & turunannya (`pacman`: Arch, Manjaro, EndeavourOS, CachyOS)
+  - **openSUSE / SLES** (`zypper`: Leap, Tumbleweed, SLES)
 
-## Instal dependensi sistem di Debian / Ubuntu VPS/LXC
+## Instal dependensi sistem (otomatis lintas distro Linux)
 
-Skrip `scripts/install-dependencies.sh` otomatis mendeteksi OS (Debian 11+ atau Ubuntu 20.04+). Jalankan sendiri di VPS/LXC sebagai root:
+Skrip `scripts/install-dependencies.sh` otomatis mendeteksi keluarga distro Linux (`ID` & `ID_LIKE` di `/etc/os-release`), manajer paket (`apt`, `dnf`/`yum`, `pacman`, `zypper`), serta arsitektur CPU (`x86_64` / `aarch64`). Jalankan di VPS/LXC sebagai root:
 
 ```sh
 ./scripts/install-dependencies.sh
 ```
 
-Skrip memasang multi-versi PHP (8.1–8.4 sesuai ketersediaan repo; `ppa:ondrej/php` di Ubuntu dan `packages.sury.org/php` di Debian) dengan default CLI PHP 8.3, Composer 2 resmi (`/usr/local/bin/composer`), MariaDB, Nginx, `cloudflared`, Python 3, serta Node.js 24 LTS/npm (dan 20/22 LTS di `/opt/node-*`). Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
+Skrip memasang PHP-FPM (multi-versi di Debian/Ubuntu via Sury/Ondřej dan di RHEL/Fedora via Remi SCL; atau PHP-FPM distro di Arch/openSUSE), Composer 2 resmi (`/usr/local/bin/composer`), MariaDB, Nginx, `cloudflared`, Python 3, serta Node.js 24 LTS + 20/22 LTS (`/opt/node-*`). Worker (`provisioner/worker.py`) dan `RuntimeCatalog` juga otomatis menyesuaikan user web (`www-data`/`nginx`/`http`/`wwwrun`), layout Nginx (`sites-enabled` vs `conf.d`), dan layout PHP-FPM per distro. Skrip tidak mengubah kredensial atau konfigurasi tunnel Anda.
 
 ## Menjalankan lokal
 
