@@ -466,6 +466,7 @@ Pastikan paket `cloudflared` dari langkah 2 sudah terpasang. Jalankan login seba
 cloudflared tunnel login
 cloudflared tunnel create hosting-lxc
 cloudflared tunnel list
+/root/.cloudflared/
 ```
 
 Jika muncul error `tunnel with name already exists` (misalnya karena tunnel `hosting-lxc` lama masih terdaftar di akun Cloudflare tetapi sudah tidak dipakai), hapus dulu tunnel lama lalu buat ulang:
