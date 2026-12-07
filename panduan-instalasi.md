@@ -1,4 +1,6 @@
-# Panduan Instalasi Hosting Panel
+# Panduan Instalasi Manual Hosting Panel
+
+> **Ingin instalasi cepat & otomatis?** Gunakan [panduan-instalasi-otomatis.md](panduan-instalasi-otomatis.md) (`setup-server.sh` + `setup-cloudflared.sh`). Dokumen ini adalah panduan **manual langkah demi langkah**.
 
 Panduan ini memasang fondasi panel pada **VPS/LXC Linux berbasis `systemd`** (Debian/Ubuntu & turunannya, RHEL/Rocky/Alma/CentOS/Oracle/Fedora, Arch/Manjaro, serta openSUSE/SLES). Satu LXC memiliki batas total CPU, RAM, dan disk; semua akun hosting berbagi batas tersebut. Contoh 4 CPU dan RAM 5 GB berarti gabungan 20 akun tidak dapat memakai lebih dari batas LXC itu.
 

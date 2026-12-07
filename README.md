@@ -71,7 +71,9 @@ Perintah akan meminta kata sandi secara interaktif. Jangan memasukkan kata sandi
 - **Web Terminal Terisolasi** (`/akun/terminal`): jalankan `composer install/update`, `npm install`, `npm run build`, `php artisan migrate`, `git`, dan perintah CLI lainnya sebagai user Linux masing-masing (dibatasi di dalam `public_html`, `ulimit`, dan timeout 180 detik).
 - Jangan memberi proses web Laravel akses root. Worker (`provisioner/worker.py`) hanya menerima operasi tervalidasi melalui Unix socket dengan pemeriksaan `SO_PEERCRED`.
 
-Untuk langkah deployment lengkap di VPS/LXC baru (termasuk Nginx & phpMyAdmin Dual-Login), ikuti [panduan-instalasi.md](panduan-instalasi.md).
+Untuk deployment di VPS/LXC baru (termasuk Nginx, phpMyAdmin Dual-Login, & Cloudflare Tunnel):
+- **Instalasi Otomatis (Disarankan):** [panduan-instalasi-otomatis.md](panduan-instalasi-otomatis.md)
+- **Instalasi Manual (Langkah demi Langkah):** [panduan-instalasi.md](panduan-instalasi.md)
 
 ## Worker provisioning Linux
 
