@@ -468,6 +468,14 @@ cloudflared tunnel create hosting-lxc
 cloudflared tunnel list
 ```
 
+Jika muncul error `tunnel with name already exists` (misalnya karena tunnel `hosting-lxc` lama masih terdaftar di akun Cloudflare tetapi sudah tidak dipakai), hapus dulu tunnel lama lalu buat ulang:
+
+```sh
+cloudflared tunnel delete hosting-lxc
+cloudflared tunnel create hosting-lxc
+cloudflared tunnel list
+```
+
 Simpan UUID tunnel yang ditampilkan. Perintah login membuat `cert.pem` di `/root/.cloudflared/`; perintah create membuat file kredensial `<UUID>.json` di direktori itu. Jangan membagikan atau memasukkan kedua file tersebut ke repository.
 
 Salin file kredensial ke direktori konfigurasi service:
