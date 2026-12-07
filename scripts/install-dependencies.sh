@@ -76,7 +76,7 @@ fi
 echo "Detected OS: ${PRETTY_NAME:-${os_id} ${os_version}} | Family: ${os_family}${deb_subfamily:+ (${deb_subfamily})} | Arch: ${raw_arch}"
 
 # Configurable multi-version defaults (override via env if needed)
-PHP_VERSIONS="${PHP_VERSIONS:-8.1 8.2 8.3 8.4}"
+PHP_VERSIONS="${PHP_VERSIONS:-8.1 8.2 8.3 8.4 8.5}"
 PHP_DEFAULT_VERSION="${PHP_DEFAULT_VERSION:-8.3}"
 NODE_DEFAULT_MAJOR="${NODE_DEFAULT_MAJOR:-24}"
 NODE_EXTRA_MAJORS="${NODE_EXTRA_MAJORS:-20 22}"
@@ -306,6 +306,32 @@ EOF
             php_packages+=("php${ver}-opcache")
         fi
     done
+
+    if [[ ${#installed_php_versions[@]} -eq 0 ]]; then
+        echo "Warning: None of the requested PHP versions (${PHP_VERSIONS}) were found; auto-detecting available php*-fpm packages..." >&2
+        local detected_ver
+        while IFS= read -r detected_ver; do
+            [[ -z "${detected_ver}" ]] && continue
+            installed_php_versions+=("${detected_ver}")
+            php_fpm_services+=("php${detected_ver}-fpm")
+            php_packages+=(
+                "php${detected_ver}-bcmath"
+                "php${detected_ver}-cli"
+                "php${detected_ver}-curl"
+                "php${detected_ver}-fpm"
+                "php${detected_ver}-gd"
+                "php${detected_ver}-intl"
+                "php${detected_ver}-mbstring"
+                "php${detected_ver}-mysql"
+                "php${detected_ver}-sqlite3"
+                "php${detected_ver}-xml"
+                "php${detected_ver}-zip"
+            )
+            if apt-cache show "php${detected_ver}-opcache" >/dev/null 2>&1; then
+                php_packages+=("php${detected_ver}-opcache")
+            fi
+        done < <(apt-cache pkgnames 2>/dev/null | grep -Eo '^php[0-9]+\.[0-9]+-fpm$' | sed -E 's/^php([0-9]+\.[0-9]+)-fpm$/\1/' | sort -Vu)
+    fi
 
     if [[ ${#installed_php_versions[@]} -eq 0 ]]; then
         echo "Error: None of the requested PHP versions (${PHP_VERSIONS}) are available for ${PRETTY_NAME:-${os_id}}." >&2
