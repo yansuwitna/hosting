@@ -480,6 +480,15 @@ ls /root/.cloudflared/
 
 Simpan UUID tunnel yang ditampilkan. Perintah login membuat `cert.pem` di `/root/.cloudflared/`; perintah create membuat file kredensial `<UUID>.json` di direktori itu. Jangan membagikan atau memasukkan kedua file tersebut ke repository.
 
+> **Cara cepat (otomatis):** Setelah tunnel dibuat, Anda dapat menjalankan satu script berikut untuk menyalin kredensial, mengatur DNS (`DOMAIN_ANDA` & `*.DOMAIN_ANDA`), membuat `/etc/cloudflared/config.yml`, memvalidasi ingress, serta memasang dan menjalankan service `cloudflared` sekaligus (menggantikan langkah salin kredensial, 12.2, 12.3, dan 12.4):
+>
+> ```sh
+> chmod +x scripts/setup-cloudflared.sh
+> ./scripts/setup-cloudflared.sh DOMAIN_ANDA
+> ```
+>
+> Jika menggunakan nama tunnel selain `hosting-lxc`, tambahkan `--tunnel NAMA_TUNNEL`.
+
 Salin file kredensial ke direktori konfigurasi service:
 
 ```sh
