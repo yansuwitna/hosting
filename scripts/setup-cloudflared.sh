@@ -111,8 +111,8 @@ else
 fi
 
 echo "[2/5] Menambahkan DNS route untuk ${DOMAIN} dan *.${DOMAIN}..."
-cloudflared tunnel route dns "${TUNNEL_NAME}" "${DOMAIN}" || true
-cloudflared tunnel route dns "${TUNNEL_NAME}" "*.${DOMAIN}" || true
+cloudflared tunnel route dns --overwrite-dns "${TUNNEL_NAME}" "${DOMAIN}" || true
+cloudflared tunnel route dns --overwrite-dns "${TUNNEL_NAME}" "*.${DOMAIN}" || true
 
 echo "[3/5] Membuat /etc/cloudflared/config.yml..."
 cat > /etc/cloudflared/config.yml <<EOF
