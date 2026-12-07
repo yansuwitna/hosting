@@ -195,6 +195,15 @@ install_debian_family() {
     fi
 
     export DEBIAN_FRONTEND=noninteractive
+
+    # Remove any malformed NodeSource repo file (e.g. node_.x from an earlier failed run) before apt-get update
+    for repo_file in /etc/apt/sources.list.d/nodesource.list /etc/apt/sources.list.d/nodesource.sources; do
+        if [[ -f "${repo_file}" ]] && grep -q 'deb\.nodesource\.com/node_\.x' "${repo_file}" 2>/dev/null; then
+            echo "Removing malformed NodeSource repo file: ${repo_file}"
+            rm -f "${repo_file}"
+        fi
+    done
+
     apt-get update
     apt-get install -y --no-install-recommends \
         apt-transport-https \
