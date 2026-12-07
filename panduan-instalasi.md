@@ -474,6 +474,7 @@ Jika muncul error `tunnel with name already exists` (misalnya karena tunnel `hos
 cloudflared tunnel delete hosting-lxc
 cloudflared tunnel create hosting-lxc
 cloudflared tunnel list
+ls /root/.cloudflared/
 ```
 
 Simpan UUID tunnel yang ditampilkan. Perintah login membuat `cert.pem` di `/root/.cloudflared/`; perintah create membuat file kredensial `<UUID>.json` di direktori itu. Jangan membagikan atau memasukkan kedua file tersebut ke repository.
