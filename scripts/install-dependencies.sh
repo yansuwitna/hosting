@@ -91,7 +91,7 @@ install_apt_key() {
     local dest="$2"
     local tmp_key
     tmp_key="$(mktemp)"
-    trap 'rm -f "${tmp_key}"' RETURN
+    trap 'rm -f "${tmp_key:-}"; trap - RETURN' RETURN
     curl -fsSL "${url}" -o "${tmp_key}"
     if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "${tmp_key}" 2>/dev/null; then
         gpg --dearmor --yes -o "${dest}" "${tmp_key}"
@@ -120,7 +120,7 @@ install_node_tarball() {
 
     local tmp_dir
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir}"' RETURN
+    trap 'rm -rf "${tmp_dir:-}"; trap - RETURN' RETURN
     curl -fsSL "${base_url}/${tarball}" -o "${tmp_dir}/${tarball}"
     printf '%s  %s\n' "${expected_sha}" "${tmp_dir}/${tarball}" | sha256sum -c -
 
@@ -149,7 +149,7 @@ install_composer() {
     local php_bin="$1"
     local expected_sig actual_sig tmp_dir
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir}"' RETURN
+    trap 'rm -rf "${tmp_dir:-}"; trap - RETURN' RETURN
     expected_sig="$(curl -fsSL https://composer.github.io/installer.sig)"
     curl -fsSL https://getcomposer.org/installer -o "${tmp_dir}/composer-setup.php"
     actual_sig="$("${php_bin}" -r "echo hash_file('sha384', '${tmp_dir}/composer-setup.php');")"
